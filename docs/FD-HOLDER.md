@@ -1,0 +1,121 @@
+# FD holder fence (`solana-fd-holder.sh`)
+
+For a validator that runs full Firedancer and holds the staked identity, with FO's standby armed on a second node as the
+spare. Tested on one testnet pair.
+
+## What it is for
+
+The spare judges the holder by the chain alone. If the holder is alive but cut off, the spare takes the staked identity, so
+the holder has to let go of it first. This fence runs on the Firedancer node and does that: when the node can no longer be
+trusted to be voting where the cluster sees it, it switches Firedancer to its unstaked key within a known time. It never
+takes an identity and never needs the staked key.
+
+## What it does
+
+While the node is staked it reads this node only (local RPC and metrics), every 2 s:
+
+| Rule | It acts when | Default |
+|---|---|---|
+| G, gap | the node was frozen or suspended: this long passed between two checks | 30 s |
+| H, unreadable | the vote metric or the root metric cannot be read for this long | 30 s |
+| V, votes | no vote of ours has appeared in a reward certificate for this long (while the vote account is inadmissible or the node is not in the epoch's stake set, it only pages) | 30 s |
+| F, root | the root has not advanced for this long | 30 s |
+| R, restart | the validator's unit has a new main process. The one that held the key is gone, so nothing is demoted or killed: a page only | |
+
+G, H, V and F demote: `firedancer set-identity <unstaked key>`, then the identity is read back. A failed demote pages and is
+retried. With `ON_DEMOTE_FAIL=kill` the fence then kills the validator's unit, and its `Restart=` brings it back unstaked.
+
+It also pages while a `firedancer watch`, or another command of the same binary, is open on a staked node: after a crash
+Firedancer cannot restart until that is closed.
+
+## Requirements
+
+- Full Firedancer (FireBAM 26.11), run by a systemd unit with `Restart=`.
+- The unstaked key is `[paths] identity_key` in Firedancer's config, so the validator always boots unstaked.
+- Python 3.11 or newer, `bash`, `curl`, `jq`, `flock`.
+
+## Install
+
+On the Firedancer node, from a checkout of this repository:
+
+```bash
+sudo mkdir -p /opt/solana-failover
+sudo install -m 755 solana-fd-holder.sh /opt/solana-failover/
+sudo install -m 600 fd-holder.env.example /opt/solana-failover/fd-holder.env
+sudo nano /opt/solana-failover/fd-holder.env
+```
+
+Fill in `FD_BIN`, `FD_CONFIG`, `FD_UNIT`, `UNSTAKED_KEYPAIR`, `STAKED_PUBKEY` (the public key only), `VOTE_PUBKEY` and, for
+pages, the Telegram settings. Then check that the fence can read everything it needs. It changes nothing and ends in
+`CHECK OK` or `CHECK NOT OK: <why>`. Run it again after every Firedancer upgrade.
+
+```bash
+sudo /opt/solana-failover/solana-fd-holder.sh --check
+```
+
+Start it. `DRY_RUN=true` is the default: it pages what it would do and does nothing.
+
+```bash
+sudo install -m 644 systemd/solana-fd-holder.service.skel /etc/systemd/system/solana-fd-holder.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now solana-fd-holder
+sudo tail -f /var/log/solana-fd-holder.log
+```
+
+Once you have watched it long enough without a `[DRY RUN] WOULD DEMOTE` page, go live:
+
+```bash
+sudo sed -i 's/^DRY_RUN=true/DRY_RUN=false/' /opt/solana-failover/fd-holder.env
+sudo systemctl restart solana-fd-holder
+```
+
+### Two optional helpers
+
+Both run before every start of the validator's unit, which they expect to be called `firebam.service`, and keep its
+automatic restart working.
+
+- `fd-viewers-off` closes any `firedancer watch` still open from the previous run.
+- `fd-vh-boot` renames the boot identity's `vote_history-<key>.bin.bak` back to `.bin`; without it Firedancer does not
+  start after a crash under the staked key. It acts only if the key file's name starts with `unstaked`. If the
+  vote-history folder is on a filesystem mounted late at boot, name it in the unit's `RequiresMountsFor=` line.
+
+```bash
+sudo install -m 755 systemd/fd-viewers-off systemd/fd-vh-boot /usr/local/sbin/
+sudo install -m 644 systemd/fd-viewers-off.service.skel /etc/systemd/system/fd-viewers-off.service
+sudo install -m 644 systemd/fd-vh-boot.service.skel /etc/systemd/system/fd-vh-boot.service
+sudo systemctl daemon-reload
+sudo systemctl enable fd-viewers-off fd-vh-boot
+```
+
+## Arming the spare
+
+The fence's start banner and `--check` print B, the longest the fence takes to let go of the identity, and the margin the
+spare needs:
+
+```
+B = 42 s: the spare needs AG_TAKE_MARGIN_SLOTS >= 218
+```
+
+On the spare, in the standby's env file:
+
+- `AG_ARMED_TAKE=true`
+- `AG_TAKE_MARGIN_SLOTS`: at least that number, and not below its default of 200
+- `TAKEOVER_DELAY`: at least the fence's `GAP_SECS` + 30 (60 with the defaults)
+
+Run the spare with `DRY_RUN=true` first, and read [Armed cold take](SAFETY.md#armed-cold-take-opt-in-rc1) before you arm
+it. Arm one spare only.
+
+## Limits
+
+- The spare cannot see the fence. If the fence is not running, or its demote keeps failing with `ON_DEMOTE_FAIL=page`, a
+  holder that is alive but cut off still holds the staked key when the spare takes it.
+- A node frozen for longer than the spare waits can vote from the moment it thaws until the fence demotes it.
+- A network cut longer than the thresholds demotes a healthy holder. Moving the stake back is manual.
+- While the node is staked, leave the boot identity's `vote_history-<key>.bin.bak` where Firedancer put it: the demote
+  needs it.
+- The validator must be started as `firedancer run ...`: with an option before `run` the fence would report it as a viewer.
+- `fd-viewers-off` expects Firedancer's default memory mount, `/mnt/.fd`.
+
+## Test results
+
+<!-- RESULTS -->
