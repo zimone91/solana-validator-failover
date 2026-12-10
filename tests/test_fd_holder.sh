@@ -704,10 +704,10 @@ s_r_start_no_systemctl() {
 
 # ── (18) --check: one read-only look ──────────────────────────────────────────────────────────────────────────
 # The env file names a log and a state directory of its own: after the look neither exists, FD_BIN was not run, nobody was paged.
-run_check() {   # run_check [argument...] (none: --check): fdh_main in a subshell; stdout, stderr and CK_RC kept
+run_check() {   # run_check [argument...] (none: --check): fdh_main in a subshell, as uid SIM_UID (root); stdout, stderr and CK_RC kept
     printf 'LOG_FILE=%q\nSTATE_DIR=%q\n%s\n' "$FK/check.log" "$FK/check.state" "${CK_ENV:-}" > "$FK/check.env"
     [[ $# -gt 0 ]] || set -- --check
-    ( FD_HOLDER_ENV="$FK/check.env"; fdh_loop() { exit 99; }; fdh_main "$@" ) > "$FK/out" 2> "$FK/err"   # 99: it ran the daemon
+    ( FD_HOLDER_ENV="$FK/check.env"; id() { printf '%s\n' "${SIM_UID:-0}"; }; fdh_loop() { exit 99; }; fdh_main "$@" ) > "$FK/out" 2> "$FK/err"   # 99: it ran the daemon
     CK_RC=$?
 }
 ck_untouched() { [[ "$(ncalls)" == 0 && "$(nsysact)" == 0 && ! -e "$FK/check.log" && ! -e "$FK/check.state" && ! -s "$FK/log" && ! -s "$FK/pages" && ! -e "$FK/tg.argv" ]]; }
@@ -745,6 +745,18 @@ s_check_bad_setting() {
     [[ $CK_RC == 1 && "$(cat "$FK/out")" == "NOT OK: CHECK_INTERVAL must be at most 5 (got 9)" ]] && ck_untouched \
         && echo "pass: a bad setting: the one line 'NOT OK: CHECK_INTERVAL ...', exit 1; no page, nothing written" \
         || echo "FAIL: $(ck_why): $(tr '\n' '|' < "$FK/out" | cut -c1-160)"
+}
+s_check_other() {   # an identity the fence does not know: it would not protect this node
+    start_world; echo other > "$FK/identity"
+    run_check
+    [[ $CK_RC == 1 && "$(head -1 "$FK/out")" == "identity: other" && "$(tail -1 "$FK/out")" == "CHECK NOT OK: the node runs 1111…, neither STAKED_PUBKEY nor the unstaked key"* ]] && ck_untouched \
+        && echo "pass: identity: other -> CHECK NOT OK, the key cut to 4 characters, exit 1" || echo "FAIL: $(ck_why)"
+}
+s_check_not_root() {   # as another user, other users' processes cannot be read: "no viewer" cannot be said
+    start_world; SIM_UID=1000
+    run_check
+    [[ $CK_RC == 1 && "$(grep -c -x -F -e 'viewers: unknown (not root)' "$FK/out")" == 1 && "$(tail -1 "$FK/out")" == "CHECK NOT OK: not run as root"* ]] && ck_untouched \
+        && echo "pass: not root: 'viewers: unknown (not root)', CHECK NOT OK, exit 1" || echo "FAIL: $(ck_why): $(grep '^viewers' "$FK/out" | cut -c1-80)"
 }
 s_check_unstaked() {
     start_world; echo unstaked > "$FK/identity"
@@ -1071,6 +1083,8 @@ check "(18i) another argument" "$FDH" s_usage --verbose
 check "(18i) one more argument" "$FDH" s_usage --check --check
 check "(18j) control: no argument" "$FDH" s_no_argument
 check "(18k) kill in B" "$FDH" s_check_kill
+check "(18l) an unknown identity" "$FDH" s_check_other
+check "(18m) not root" "$FDH" s_check_not_root
 echo ""; echo "─── (19) a viewer open on a staked node ───"
 check "(19a) found" "$FDH" s_viewer_paged
 for sub in run run1 configure set-identity; do check "(19b) control: $sub" "$FDH" s_viewer_sub "$sub"; done
@@ -1148,6 +1162,8 @@ mut "check: no identity is OK"    '/# \[check: identity\]$/ s/"$FDH_ID" == unrea
 mut "check: no vote gauge is OK"  '/# \[check: vote gauge\]$/ s/-z "$FDH_V"/-n ""/'                                     s_check_not_ok 'V=""' "replay_last_rewarded_vote_slot: unreadable" "the vote gauge"
 mut "check: no root gauge is OK"  '/# \[check: root gauge\]$/ s/-z "$FDH_F"/-n ""/'                                     s_check_not_ok 'F=""' "replay_root_slot: unreadable" "the root gauge"
 mut "check: a viewer is OK"       '/# \[check: viewers\]$/ s/-n "$FDH_VIEWERS"/-n ""/'                                  s_check_not_ok 'mkproc 4200001 "$FD_BIN" "$FD_BIN" watch' "viewers: pid 4200001 (watch)" "a viewer is open: pid 4200001 (watch)"
+mut "check: another identity is OK" '/# \[check: other identity\]$/ s/"$FDH_ID" == other/"$FDH_ID" == never/'            s_check_other
+mut "check: not root is OK"       '/# \[check: not root\]$/ s/$looked == not-root/$looked == never/'                    s_check_not_root
 # viewers
 mut "viewer: any binary"          '/# \[viewer: this binary\]$/d'                                                       s_viewer_other_binary
 mut "viewer: a replaced binary missed" '/# \[viewer: a replaced binary\]$/d'                                            s_viewer_deleted

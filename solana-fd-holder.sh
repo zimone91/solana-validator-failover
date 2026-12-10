@@ -681,9 +681,13 @@ fdh_check() {
     fdh_read_identity
     fdh_read_metrics
     fdh_read_main_pid
-    fdh_find_viewers || looked=no
+    # Only root sees every process: as anyone else, "no viewer open" cannot be said.
+    if [[ "$(id -u)" != 0 ]]; then looked=not-root                                    # [check: root]
+    else fdh_find_viewers || looked=no
+    fi
     if [[ -n "$FDH_VIEWERS" ]]; then viewers=$FDH_VIEWERS
     elif [[ $looked == yes ]]; then viewers=none
+    elif [[ $looked == not-root ]]; then viewers="unknown (not root)"
     else viewers=unknown
     fi
     printf 'identity: %s\n' "$FDH_ID"
@@ -696,9 +700,11 @@ fdh_check() {
     fdh_bound
     printf 'B = %s s: the spare needs AG_TAKE_MARGIN_SLOTS >= %s\n' "$FDH_B" "$FDH_SLOTS"
     if [[ "$FDH_ID" == unreadable ]]; then wrong="the identity cannot be read (getIdentity on $LOCAL_RPC)"   # [check: identity]
+    elif [[ "$FDH_ID" == other ]]; then wrong="the node runs ${FDH_ID_PUBKEY:0:4}…, neither STAKED_PUBKEY nor the unstaked key: the fence would not protect it"   # [check: other identity]
     elif [[ -z "$FDH_V" ]]; then wrong="the vote gauge replay_last_rewarded_vote_slot cannot be read ($METRICS_URL)"   # [check: vote gauge]
     elif [[ -z "$FDH_F" ]]; then wrong="the root gauge replay_root_slot cannot be read ($METRICS_URL)"        # [check: root gauge]
     elif [[ -n "$FDH_VIEWERS" ]]; then wrong="a viewer is open: $FDH_VIEWERS"                                 # [check: viewers]
+    elif [[ $looked == not-root ]]; then wrong="not run as root, so an open viewer cannot be ruled out: run it with sudo"   # [check: not root]
     elif [[ $looked == no ]]; then wrong="the look for viewers did not finish"
     fi
     if [[ -n "$wrong" ]]; then

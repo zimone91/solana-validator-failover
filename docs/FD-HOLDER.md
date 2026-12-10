@@ -96,7 +96,8 @@ spare needs:
 B = 42 s: the spare needs AG_TAKE_MARGIN_SLOTS >= 218
 ```
 
-That is with the defaults and `ON_DEMOTE_FAIL=page`. With `kill` B is 4 s longer: 46 s and 238.
+That is with the defaults and `ON_DEMOTE_FAIL=page`. With `kill` B is 4 s longer: 46 s and 238. Those 4 s were measured,
+they are not a limit: give the spare more margin than the number printed.
 
 On the spare, in the standby's env file:
 
