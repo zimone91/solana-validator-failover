@@ -865,6 +865,11 @@ mut "systemctl stop, not kill"    '/# \[the kill\]$/ s/systemctl kill --kill-who
 mut "the identity_key check removed" '/# \[identity_key check\]$/d'                                                   s_start_refuses UNSTAKED_KEYPAIR 'echo "$SPK" > "$FK/identity.pub"'
 mut "a lower vote gauge = a rise" '/# \[rise: vote\]$/ s/fdh_gt "$FDH_V" "$FDH_V_VAL"/[[ "$FDH_V" != "$FDH_V_VAL" ]]/' s_lower_is_no_rise
 mut "a lower root = a rise"       '/# \[rise: root\]$/ s/fdh_gt "$FDH_F" "$FDH_F_VAL"/[[ "$FDH_F" != "$FDH_F_VAL" ]]/' s_root_falls
+mut "rule R removed"              's/^fdh_rule_r() {$/fdh_rule_r() { return 0;/'                                      s_r_gone h_restarts "a new MainPID"
+mut "R: the comparison flipped"   '/# \[rule R: compare\]$/ s/"$is" != "$was"/"$is" == "$was"/'                       s_r_hung h_silent "the same MainPID"
+mut "R: no answer = a restart"    '/# \[rule R: unread\]$/d'                                                           s_r_hung h_pid_fails "systemctl fails"
+mut "R: 0 at the start is a PID"  's/\[\[ "$FDH_MAIN_PID" != 0 \]\] && FDH_HOLDER_PID/FDH_HOLDER_PID/'                s_r_off 0
+mut "R: not asked before G"       '/^    \[\[ -n "$FDH_PENDING" \]\] && fdh_rule_r /d'                                 s_r_pending_gap 2000
 if command -v flock > /dev/null 2>&1; then
     mut "the pause keeps the lock" 's/sleep "$CHECK_INTERVAL" 8>&- &/sleep "$CHECK_INTERVAL" \&/'                       s_lock_dies_with_daemon
 else
