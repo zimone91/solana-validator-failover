@@ -6543,6 +6543,19 @@ _selffence_demote() {
     return 1
 }
 
+# The re-take lockout ends with its window. SELF_FENCE_DEMOTE_TIME is a mono_now stamp of ONE boot, and load_state, which cannot tell
+# how old a stamp of another boot is, re-holds it IN FULL (fail toward HELD). A mark left in the state file therefore started the whole
+# lockout again at every later reboot, however long ago the self-fence was (measured: after a reboot a spare took the identity 446 s
+# after the holder died instead of 70). So once the window has passed within this boot, the mark is cleared and saved. A lockout still
+# running keeps its mark, and a reboot during it still re-holds it in full.
+_selffence_lockout_expire() {
+    [[ ${SELF_FENCE_DEMOTE_TIME:-0} -gt 0 ]] || return 0
+    [[ $(( $(mono_now) - SELF_FENCE_DEMOTE_TIME )) -ge ${SELF_FENCE_RETAKE_COOLDOWN:-600} ]] || return 0   # [lockout: over]
+    SELF_FENCE_DEMOTE_TIME=0
+    save_state                                                                      # [lockout: saved]
+    log_info "Re-take lockout over: ${SELF_FENCE_RETAKE_COOLDOWN:-600}s have passed since the self-fence demote; its mark is cleared, so a reboot does not start it again"
+}
+
 # v0.6.9 (H1): the PRIMARY's check_self_fence_isolation, ported body-for-body; the demote action is
 # _selffence_demote (give-back + lockout) instead of switch_to_unstaked. Signals and their arming
 # rules are byte-equivalent — see the primary for the full per-signal rationale (F1 no-answer,
@@ -7678,6 +7691,8 @@ while $_running; do
         log_info "[fence-marker] fenced-demoted cleared on the first clean cycle (§2.2 contract)"
     fi
     _last_known_identity="$CURRENT_IDENTITY"   # v0.6.9 (H1): remembered for the staked-unreachable URGENT page above
+    # Staked or not, in quiet cycles too. Here, after the identity read: the save records the role, and a cycle that cannot read it saves nothing.
+    _selffence_lockout_expire   # [lockout: every cycle]
     flush_pending_alerts   # v0.6.1 (N3): retry any alert that failed to send earlier
 
     # Recovery from an UNKNOWN-identity episode (paged below): announce once, re-arm the episode.
