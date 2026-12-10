@@ -28,6 +28,8 @@
 #   (20) the helpers: systemd/fd-viewers-off on a fake process list closes viewers only while no FD runs; both parse
 #   (21) a restarted fence goes on with the tenure from $STATE_DIR/tenure: every timer, a pending demote, rule R; a file too old,
 #        from another boot, about another process, cut or malformed -> a fresh tenure, and the log says why
+#   (22) --test-page: one page to Telegram; sent, refused, no network, not set; the token in no argument and no output
+#   (23) the version: --version, the start banner, and the facts job's version step, which holds the fence to the daemons'
 #
 # harness: tests/lib/harness.sh - ok/bad + banners, paths, load_seam, mutate().
 set +e
@@ -790,14 +792,14 @@ s_check_no_systemctl() {   # a warning the start checks log must go to stderr, n
 s_usage() {   # s_usage <argument...>
     start_world
     run_check "$@"
-    [[ $CK_RC == 2 && ! -s "$FK/out" && "$(grep -c . "$FK/err")" == 1 ]] && grep -q '^usage: .* \[--check|--test-page\]$' "$FK/err" && ck_untouched \
+    [[ $CK_RC == 2 && ! -s "$FK/out" && "$(grep -c . "$FK/err")" == 1 ]] && grep -q '^usage: .* \[--check|--test-page|--version\]$' "$FK/err" && ck_untouched \
         && echo "pass: '$*': one usage line on stderr, exit 2, nothing else" || echo "FAIL: '$*': $(ck_why), stderr [$(head -2 "$FK/err" | tr '\n' ' ' | cut -c1-120)]"
 }
 s_no_argument() {   # no argument is the daemon, as before: the lock, the start checks, the banner, the loop
     start_world
     printf 'LOG_FILE=%q\nSTATE_DIR=%q\n' "$FK/check.log" "$FK/check.state" > "$FK/check.env"
     ( FD_HOLDER_ENV="$FK/check.env"; fdh_loop() { echo looped > "$FK/looped"; exit 0; }; fdh_main ) > /dev/null 2>&1
-    [[ -f "$FK/looped" ]] && grep -q 'FD holder fence (solana-fd-holder.sh) starting' "$FK/check.log" \
+    [[ -f "$FK/looped" ]] && grep -q -F "FD holder fence (solana-fd-holder.sh) v$FO_VERSION starting" "$FK/check.log" \
         && echo "pass: no argument: the daemon - its banner in LOG_FILE, then the loop" || echo "FAIL: the loop was $([[ -f "$FK/looped" ]] && echo reached || echo not reached)"
 }
 # ── (19) viewers ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -1103,6 +1105,40 @@ s_tp_unset() {   # s_tp_unset <env line that empties a setting>
     [[ $TP_RC == 1 && "$(cat "$FK/out")" == "TEST PAGE NOT SENT: Telegram is not set in $FK/tp.env" && ! -e "$FK/tg.argv" ]] && tp_untouched \
         && echo "pass: $1: 'Telegram is not set in <the env file>', exit 1, nothing sent" || echo "FAIL: $(tp_why)"
 }
+# ── (23) the version: --version, the start banner, and the facts job's version step ───────────────────────────
+s_version() {   # s_version <script>: --version prints "<name> <FO_VERSION>" and nothing else, exit 0, before any env file is read
+    local d o rc v name
+    d=$(mktemp -d "$WORK/ver.XXXXXX")
+    printf ': > %q\n' "$d/env-was-read" > "$d/env"
+    v=$(sed -n 's/^FO_VERSION="\([^"]*\)".*$/\1/p' "$1" | head -1); name=$(basename "$1" .sh)
+    o=$(cd "$d" && env -i PATH="$PATH" HOME="$d" FD_HOLDER_ENV="$d/env" "$BASH" "$1" --version 2> "$d/err"); rc=$?
+    [[ $rc == 0 && "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ && "$o" == "$name $v" && ! -s "$d/err" && ! -e "$d/env-was-read" ]] \
+        && echo "pass: --version prints '$name $v' and nothing else, exit 0, no env file read" \
+        || echo "FAIL: exit $rc, said [$o], stderr [$(head -1 "$d/err" | cut -c1-80)], env file read: $([[ -e "$d/env-was-read" ]] && echo yes || echo no)"
+}
+s_banner_version() {
+    fdh_banner
+    [[ "$(head -1 "$FK/log")" == *"=== FD holder fence (solana-fd-holder.sh) v$FO_VERSION starting ===" ]] \
+        && echo "pass: the banner's first line says v$FO_VERSION" || echo "FAIL: [$(head -1 "$FK/log" | cut -c1-120)]"
+}
+s_version_step() {   # s_version_step [another version for the fence's copy]: the facts job's version step over a copy of the files it reads
+    local d="$WORK/vs.$RANDOM" body f out rc
+    body=$(awk -v name="the version string is ONE value everywhere an operator reads it" \
+        'index($0, "      - name: " name) == 1 { f = 1; next } f && /^      - name:/ { exit } f && /^        run: \|$/ { r = 1; next } f && r { sub(/^          /, ""); print }' \
+        "$HARNESS_DIR/.github/workflows/ci.yml")
+    [[ -n "$body" ]] || { echo "FAIL: the version step is not in the workflow file"; return; }
+    mkdir -p "$d/docs"
+    for f in solana-primary-failover.sh solana-standby-failover.sh deploy-failover.sh deploy-failover-standby.sh solana-fd-holder.sh CHANGELOG.md \
+             failover.env.example failover-standby.env.example docs/DEPLOYMENT-MANUAL.md docs/NOTIFICATIONS.md; do cp "$HARNESS_DIR/$f" "$d/$f"; done
+    [[ -n "${1:-}" ]] && sed "s/^FO_VERSION=\"[^\"]*\"/FO_VERSION=\"$1\"/" "$HARNESS_DIR/solana-fd-holder.sh" > "$d/solana-fd-holder.sh"
+    out=$(cd "$d" && "$BASH" -e -c "$body" 2>&1); rc=$?
+    if [[ -z "${1:-}" ]]; then
+        [[ $rc == 0 ]] && echo "pass: the facts job's version step is green over the tree, the fence included" || echo "FAIL: rc $rc: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-180)"
+    else
+        [[ $rc == 1 && "$out" == *"solana-fd-holder.sh: FO_VERSION assignments=1 value='$1'"* ]] \
+            && echo "pass: CONTROL: only the fence says $1: the version step is red and names it" || echo "FAIL: rc $rc: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-180)"
+    fi
+}
 
 # ── run ───────────────────────────────────────────────────────────────────────────────────────────────────────
 echo ""; echo "─── (1) V: our votes stop appearing in reward certificates ───"
@@ -1339,6 +1375,11 @@ check "(22b) refused" "$FDH" s_tp_failed 'printf "{\"ok\":false,\"error_code\":4
 check "(22c) no network" "$FDH" s_tp_failed 'echo 7 > "$FK/tg.rc"' "no answer from api.telegram.org (curl exit 7)"
 check "(22d) no token" "$FDH" s_tp_unset 'TELEGRAM_BOT_TOKEN=""'
 check "(22d) no chat id" "$FDH" s_tp_unset 'TELEGRAM_CHAT_ID=""'
+echo ""; echo "─── (23) the version ───"
+check "(23a) --version" "$FDH" s_version "$FDH"
+check "(23b) the banner" "$FDH" s_banner_version
+check "(23c) the facts step" "$FDH" s_version_step
+check "(23c) control: another version" "$FDH" s_version_step 0.8.0-rc0
 
 # ── (M) mutants: each rule broken on a copy of the daemon, and the scenario that holds it must turn red ───────
 # A mutant counts only when it parses and its scenario answers FAIL: (a mutant that merely crashes the world is "no verdict", a red).
@@ -1435,6 +1476,12 @@ mut "restart: saved without the demote"      '/# \[pending before the command\]$
 mut "test page: sent without Telegram set"   '/# \[test page: Telegram set\]$/ s/-z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID"/-n ""/'  s_tp_unset 'TELEGRAM_BOT_TOKEN=""'
 mut "test page: a refusal read as sent"      '/# \[test page: the answer\]$/ s/$rc -eq 0/0 -eq 0/'             s_tp_failed 'echo 7 > "$FK/tg.rc"' "no answer from api.telegram.org (curl exit 7)"
 mut "test page: writes into LOG_FILE"        '/# \[test page: nothing into LOG_FILE\]$/d'                      s_tp_sent
+# the version
+mut "the banner says no version"             's/v${FO_VERSION} starting/starting/'                              s_banner_version
+if mutate "$FDH" '/^if \[\[ "\${BASH_SOURCE\[0\]}" == "\$0" && "\${1:-}" == "--version" \]\]; then$/,/^fi$/d' "$WORK/noversion.sh"; then
+    r=$(world "$FDH" s_version "$WORK/noversion.sh")
+    case "$r" in FAIL:*) ok "(M) --version unanswered: killed ($(printf '%s' "${r#FAIL: }" | cut -c1-90))" ;; *) bad "(M) --version unanswered: ${r:-no verdict}" ;; esac
+fi
 if command -v flock > /dev/null 2>&1; then
     mut "the pause keeps the lock" 's/sleep "$CHECK_INTERVAL" 8>&- &/sleep "$CHECK_INTERVAL" \&/'                       s_lock_dies_with_daemon
 else

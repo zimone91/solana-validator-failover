@@ -49,6 +49,14 @@
 shopt -u patsub_replacement 2>/dev/null || true
 export LC_ALL=C
 
+# The version the operator reads, one value with the daemons' (the facts job pins it): the start banner and --version say it.
+# --version answers only when this file is EXECUTED, before anything else runs: no env file, no network.
+FO_VERSION="0.8.0-rc1"
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == "--version" ]]; then
+    _fo_name=${0##*/}; _fo_name=${_fo_name%.sh}
+    printf '%s %s\n' "$_fo_name" "$FO_VERSION"; exit 0
+fi
+
 # ========================= CONFIG (defaults; the env file overrides) =========
 FD_BIN=""
 FD_CONFIG=""
@@ -324,7 +332,7 @@ fdh_banner() {
     fdh_bound
     [[ "$ON_DEMOTE_FAIL" == kill ]] && kill_part=" + 2 (one read) + 2 (the kill)"
     [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] && tg="set"
-    log_info "=== FD holder fence (solana-fd-holder.sh) starting ==="
+    log_info "=== FD holder fence (solana-fd-holder.sh) v${FO_VERSION} starting ==="
     log_info "FD_BIN=$FD_BIN FD_CONFIG=$FD_CONFIG FD_UNIT=$FD_UNIT UNSTAKED_KEYPAIR=$UNSTAKED_KEYPAIR"
     log_info "staked ${STAKED_PUBKEY:0:4}… unstaked ${FDH_UNSTAKED_PUBKEY:0:4}… VOTE_PUBKEY=$VOTE_PUBKEY LOCAL_RPC=$LOCAL_RPC METRICS_URL=$METRICS_URL"
     log_info "CHECK_INTERVAL=$CHECK_INTERVAL VOTE_STALL_SECS=$VOTE_STALL_SECS ROOT_STALL_SECS=$ROOT_STALL_SECS UNREADABLE_SECS=$UNREADABLE_SECS GAP_SECS=$GAP_SECS ARM_SECS=$ARM_SECS DEMOTE_TIMEOUT=$DEMOTE_TIMEOUT"
@@ -855,7 +863,7 @@ fdh_main() {   # no argument: the daemon; --check: one read-only look; --test-pa
         0:) ;;
         1:--check) fdh_check ;;               # exits 0 or 1
         1:--test-page) fdh_test_page ;;       # exits 0 or 1
-        *) printf 'usage: %s [--check|--test-page]\n' "${0##*/}" >&2
+        *) printf 'usage: %s [--check|--test-page|--version]\n' "${0##*/}" >&2
            exit 2 ;;
     esac
     fdh_install_traps

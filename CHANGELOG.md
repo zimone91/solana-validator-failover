@@ -3,6 +3,19 @@
 All notable changes are documented here. Versions follow the project's internal `v0.6.x` line;
 `v0.6.9` is the first public release.
 
+## v0.8.0-rc1 — unreleased
+
+Release candidate: the node that holds the staked identity may now run full Firedancer.
+
+- **A fence for a Firedancer holder (new: `solana-fd-holder.sh`).** An armed spare takes the staked identity by the chain alone, so a holder that is cut
+  off has to let go of it first. On Agave the primary daemon does that. On Firedancer this fence does: when the node's votes stop landing, its root stops,
+  its metrics cannot be read or the host was frozen, for 30 s by default, it switches Firedancer to its unstaked key. It never takes an identity. Two
+  optional helpers keep Firedancer's automatic restart working: `fd-viewers-off` and `fd-vh-boot`. Installation and limits: `docs/FD-HOLDER.md`.
+- **The spare's re-take lockout no longer starts again at every reboot.** After a self-fence the spare does not take the identity back for 10 minutes
+  (`SELF_FENCE_RETAKE_COOLDOWN`). The mark of that self-fence stayed in the state file for good, and every later reboot held the lockout in full again.
+  Measured on the testnet pair: the spare took the identity 446 s after the holder died, instead of 70. The mark is now cleared when the lockout ends.
+- **An armed spare says that it is armed.** Its status line used to say that the node never takes the staked identity automatically.
+
 ## v0.7.0 — 2026-11-09
 
 The v0.7 line, final. The details are in the two release-candidate entries below, in `docs/SAFETY.md` and in the manual; in short:
