@@ -498,8 +498,8 @@ fx_ctl pending  out "pending 0 T2" 's/if \$y\[0\] == 0 then "pending 0"/if $y[0]
 fx_ctl request  req1 "$(fx_run "$STANDBY" "$LIVE_MAINNET" | tr '|' '\n' | grep '^req1=' | cut -d= -f2-)" 's/\\"encoding\\":\\"base64\\"/\\"encoding\\":\\"jsonParsed\\"/' "$LIVE_MAINNET"
 
 # ── (20) the status line says what an ARMED standby does ─────────────────────────────────────────
-# The same function in both daemons: only a daemon with the armed take (_ag_take_allowed, the standby's) and
-# AG_ARMED_TAKE exactly "true" says it takes the identity by itself; every other node says it never does.
+# The same function in both daemons: only the spare (_proof_role_is_spare) with AG_ARMED_TAKE exactly "true" says
+# it takes the identity by itself; every other node says it never does.
 echo ""; echo "─── (20) the status line: an armed standby says it takes the identity; unarmed and the primary say never ───"
 sl_run() {   # sl_run <script> <AG_ARMED_TAKE> <DRY_RUN> → the status line
     (
@@ -537,7 +537,7 @@ sl_ctl() {   # sl_ctl <label> <script> <sed expr> <AG_ARMED_TAKE> <the line the 
     rm -rf "$d"
 }
 sl_ctl every-standby "$STANDBY" '/# \[status line: armed\]$/ s/ && \[\[ "${AG_ARMED_TAKE:-}" == "true" \]\]//' false "$SL_NEVER"
-sl_ctl the-primary   "$PRIMARY" '/# \[status line: armed\]$/ s/declare -F _ag_take_allowed > \/dev\/null && //' true "$SL_NEVER"
+sl_ctl the-primary   "$PRIMARY" '/# \[status line: armed\]$/ s/_proof_role_is_spare && //' true "$SL_NEVER"
 sl_ctl never-armed   "$STANDBY" '/# \[status line: armed\]$/ s/== "true"/== "never"/' true "$SL_ARMED"
 
 # the harness's banner (6.3.1 fix round 7 — the delta panel 6's H4): the same RESULTS lines, and a network client the
