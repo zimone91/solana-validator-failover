@@ -37,6 +37,9 @@
 # start checks, then the identity, the four gauges, FD_UNIT's MainPID, the open viewers and the bound; the last line is
 # CHECK OK (exit 0) or CHECK NOT OK: <why> (exit 1). No page, no lock, nothing written to LOG_FILE or STATE_DIR, no demote.
 #
+# solana-fd-holder.sh --test-page: one page to Telegram, so the operator sees at the installation that pages arrive. It reads
+# the env file and nothing else; the last line is TEST PAGE SENT (exit 0) or TEST PAGE NOT SENT: <why> (exit 1).
+#
 # Config: a bash env file, default /opt/solana-failover/fd-holder.env (FD_HOLDER_ENV=<path> reads another one); template:
 # fd-holder.env.example. Unit: systemd/solana-fd-holder.service.skel. Docs: docs/FD-HOLDER.md. Tests: tests/test_fd_holder.sh.
 # Needs: bash, curl, jq, awk, timeout, flock, readlink, python3 3.11+ (tomllib), and systemctl (without it rule R is off, and
@@ -127,15 +130,19 @@ log_error() { log ERROR "$@"; }
 
 fdh_page_text() { printf '%s\n%s\nhost %s, vote account %s' "$1" "$2" "${HOSTNAME:-unknown}" "$VOTE_PUBKEY"; }
 
-fdh_send_telegram() {   # <text>. The token reaches curl in its config on stdin, never as an argument.
-    local out rc
+fdh_send_telegram() {   # <text>. The token reaches curl in its config on stdin, never as an argument. A failure sets FDH_TG_WHY.
+    local out rc why
     [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] || return 0
     out=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" \
         | curl -s -m 10 --config - --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text=$1" 2>/dev/null 8>&-)
     rc=$?
-    [[ $rc -eq 0 ]] || { log_warn "Telegram send failed (curl exit $rc)"; return 1; }
-    [[ "$out" == *'"ok":true'* ]] || { log_warn "Telegram did not accept the page"; return 1; }
-    return 0
+    [[ $rc -eq 0 ]] || { FDH_TG_WHY="no answer from api.telegram.org (curl exit $rc)"; log_warn "Telegram send failed (curl exit $rc)"; return 1; }
+    [[ "$out" == *'"ok":true'* ]] && return 0
+    why=$(printf '%s' "$out" | jq -r '.description | strings' 2>/dev/null)
+    why=${why//"$TELEGRAM_BOT_TOKEN"/(token)}
+    FDH_TG_WHY="Telegram refused it${why:+: ${why:0:200}}"
+    log_warn "Telegram did not accept the page"
+    return 1
 }
 
 fdh_page() {   # <title> <detail>: into the log, then to Telegram in the background - a page never delays the act
@@ -809,6 +816,28 @@ fdh_check() {
     exit 0
 }
 
+# ========================= --test-page =======================================
+# One page to Telegram, for the operator at the installation: does a page reach the phone? The env file and nothing else - no
+# start checks, no lock, no demote, nothing written to LOG_FILE.
+fdh_test_page() {
+    local f="${FD_HOLDER_ENV:-/opt/solana-failover/fd-holder.env}" rc
+    log() { printf '%s: %s\n' "$1" "${*:2}" >&2; }                                   # [test page: nothing into LOG_FILE]
+    fdh_load_env
+    if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then                # [test page: Telegram set]
+        printf 'TEST PAGE NOT SENT: Telegram is not set in %s\n' "$f"
+        exit 1
+    fi
+    FDH_TG_WHY=""
+    fdh_page_now "FD HOLDER: TEST PAGE" "a test: the pages of the FD holder fence on this host arrive here"
+    rc=$?
+    if [[ $rc -eq 0 ]]; then                                                         # [test page: the answer]
+        printf 'TEST PAGE SENT\n'
+        exit 0
+    fi
+    printf 'TEST PAGE NOT SENT: %s\n' "${FDH_TG_WHY:-Telegram did not accept it}"
+    exit 1
+}
+
 # ========================= SIGNALS AND THE LOOP ==============================
 fdh_stop() { log_info "SIG$1: stopping; the fence changes nothing on its way out"; exit 0; }
 fdh_install_traps() { trap 'fdh_stop TERM' TERM; trap 'fdh_stop INT' INT; }
@@ -821,11 +850,12 @@ fdh_loop() {
     done
 }
 
-fdh_main() {   # no argument: the daemon; --check: one read-only look, then exit
+fdh_main() {   # no argument: the daemon; --check: one read-only look; --test-page: one page to Telegram
     case "$#:${1:-}" in
         0:) ;;
-        1:--check) fdh_check ;;   # exits 0 or 1
-        *) printf 'usage: %s [--check]\n' "${0##*/}" >&2
+        1:--check) fdh_check ;;               # exits 0 or 1
+        1:--test-page) fdh_test_page ;;       # exits 0 or 1
+        *) printf 'usage: %s [--check|--test-page]\n' "${0##*/}" >&2
            exit 2 ;;
     esac
     fdh_install_traps

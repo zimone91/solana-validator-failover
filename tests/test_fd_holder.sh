@@ -106,7 +106,12 @@ EOS
 sim_curl() {
     local u="" a st
     for a in "$@"; do
-        if [[ "$a" == --config ]]; then printf '%s\n' "$*" >> "$FK/tg.argv"; cat >> "$FK/tg.stdin"; printf '{"ok":true,"result":{}}'; return 0; fi
+        if [[ "$a" == --config ]]; then   # Telegram: accepted, unless tg.reply says otherwise or tg.rc makes curl fail
+            printf '%s\n' "$*" >> "$FK/tg.argv"; cat >> "$FK/tg.stdin"
+            [[ -f "$FK/tg.rc" ]] && return "$(cat "$FK/tg.rc")"
+            if [[ -f "$FK/tg.reply" ]]; then cat "$FK/tg.reply"; else printf '{"ok":true,"result":{}}'; fi
+            return 0
+        fi
         case "$a" in http://*|https://*) u=$a ;; esac
     done
     printf 'curl %s\n' "$u" >> "$FK/events"
@@ -785,7 +790,7 @@ s_check_no_systemctl() {   # a warning the start checks log must go to stderr, n
 s_usage() {   # s_usage <argument...>
     start_world
     run_check "$@"
-    [[ $CK_RC == 2 && ! -s "$FK/out" && "$(grep -c . "$FK/err")" == 1 ]] && grep -q '^usage: .* \[--check\]$' "$FK/err" && ck_untouched \
+    [[ $CK_RC == 2 && ! -s "$FK/out" && "$(grep -c . "$FK/err")" == 1 ]] && grep -q '^usage: .* \[--check|--test-page\]$' "$FK/err" && ck_untouched \
         && echo "pass: '$*': one usage line on stderr, exit 2, nothing else" || echo "FAIL: '$*': $(ck_why), stderr [$(head -2 "$FK/err" | tr '\n' ' ' | cut -c1-120)]"
 }
 s_no_argument() {   # no argument is the daemon, as before: the lock, the start checks, the banner, the loop
@@ -1066,6 +1071,39 @@ s_rs_killed() {   # s_rs_killed <hook> <command|read-back> <dies at> <seconds la
         || echo "FAIL: $6: died at +$at (want +$3), demotes $(ncalls), DEMOTED pages $(npage "FD HOLDER DEMOTED"): $(grep -m1 'saved tenure' "$FK/log" | cut -c22-130)"
 }
 
+# ── (22) --test-page: one page to Telegram ────────────────────────────────────────────────────────────────────
+# The env file names a log and a state directory of its own: after the page neither exists, and the token is in no output.
+TP_TOKEN='123456:AAfake-token-value'
+run_testpage() {   # run_testpage [env line...]: --test-page in a subshell with its own env file; stdout, stderr and TP_RC kept
+    printf 'LOG_FILE=%q\nSTATE_DIR=%q\nTELEGRAM_BOT_TOKEN=%q\nTELEGRAM_CHAT_ID=100\n' "$FK/tp.log" "$FK/tp.state" "$TP_TOKEN" > "$FK/tp.env"
+    local a; for a in "$@"; do printf '%s\n' "$a" >> "$FK/tp.env"; done
+    ( FD_HOLDER_ENV="$FK/tp.env"; fdh_send_telegram() { fdh_real_send_telegram "$@"; }
+      fdh_startup_checks() { exit 98; }; fdh_single_instance() { exit 97; }; fdh_loop() { exit 99; }   # none of them may run
+      fdh_main --test-page ) > "$FK/out" 2> "$FK/err"
+    TP_RC=$?
+}
+tp_untouched() { [[ "$(ncalls)" == 0 && ! -e "$FK/tp.log" && ! -e "$FK/tp.state" && ! -s "$FK/log" ]] && ! grep -q "$TP_TOKEN" "$FK/out" "$FK/err" "$FK/tg.argv" 2>/dev/null; }
+tp_calls() { local n; n=$(grep -c -e '--config' "$FK/tg.argv" 2>/dev/null); printf '%s' "${n:-0}"; }   # curl calls (the page's text is 3 lines)
+tp_why() { printf 'exit %s, said [%s], curl calls %s' "$TP_RC" "$(tr '\n' '|' < "$FK/out" | cut -c1-140)" "$(tp_calls)"; }
+s_tp_sent() {
+    run_testpage
+    [[ $TP_RC == 0 && "$(cat "$FK/out")" == "TEST PAGE SENT" && "$(tp_calls)" == 1 ]] && grep -q 'FD HOLDER: TEST PAGE' "$FK/tg.argv" \
+        && grep -q "bot$TP_TOKEN/sendMessage" "$FK/tg.stdin" && tp_untouched \
+        && echo "pass: accepted: one page titled FD HOLDER: TEST PAGE, 'TEST PAGE SENT', exit 0; the token only on curl's stdin" \
+        || echo "FAIL: $(tp_why)"
+}
+s_tp_failed() {   # s_tp_failed <setup> <how the last line goes on after "TEST PAGE NOT SENT: ">
+    eval "$1"
+    run_testpage
+    [[ $TP_RC == 1 && "$(cat "$FK/out")" == "TEST PAGE NOT SENT: $2" ]] && tp_untouched \
+        && echo "pass: 'TEST PAGE NOT SENT: $2', exit 1" || echo "FAIL: $(tp_why)"
+}
+s_tp_unset() {   # s_tp_unset <env line that empties a setting>
+    run_testpage "$1"
+    [[ $TP_RC == 1 && "$(cat "$FK/out")" == "TEST PAGE NOT SENT: Telegram is not set in $FK/tp.env" && ! -e "$FK/tg.argv" ]] && tp_untouched \
+        && echo "pass: $1: 'Telegram is not set in <the env file>', exit 1, nothing sent" || echo "FAIL: $(tp_why)"
+}
+
 # ── run ───────────────────────────────────────────────────────────────────────────────────────────────────────
 echo ""; echo "─── (1) V: our votes stop appearing in reward certificates ───"
 check "(1) V" "$FDH" s_v_stall
@@ -1295,6 +1333,12 @@ check "(21m) DRY_RUN" "$FDH" s_rs_dry
 check "(21n) killed while set-identity runs" "$FDH" s_rs_killed h_silent command 50 14 H "FD frozen, the fence killed while set-identity runs"
 check "(21n) killed after it timed out" "$FDH" s_rs_killed h_silent read-back 62 4 H "FD frozen, set-identity times out, the fence killed in the read-back"
 check "(21n) a gap demote" "$FDH" s_rs_killed h_freeze20 command 60 14 G "a demote after a host freeze, the fence killed in it: rung G is not asked again"
+echo ""; echo "─── (22) --test-page: one page to Telegram ───"
+check "(22a) accepted" "$FDH" s_tp_sent
+check "(22b) refused" "$FDH" s_tp_failed 'printf "{\"ok\":false,\"error_code\":401,\"description\":\"Unauthorized\"}" > "$FK/tg.reply"' "Telegram refused it: Unauthorized"
+check "(22c) no network" "$FDH" s_tp_failed 'echo 7 > "$FK/tg.rc"' "no answer from api.telegram.org (curl exit 7)"
+check "(22d) no token" "$FDH" s_tp_unset 'TELEGRAM_BOT_TOKEN=""'
+check "(22d) no chat id" "$FDH" s_tp_unset 'TELEGRAM_CHAT_ID=""'
 
 # ── (M) mutants: each rule broken on a copy of the daemon, and the scenario that holds it must turn red ───────
 # A mutant counts only when it parses and its scenario answers FAIL: (a mutant that merely crashes the world is "no verdict", a red).
@@ -1387,6 +1431,10 @@ mut "restart: a warning every cycle"    '/# \[save: one warning a tenure\]$/d'  
 mut "restart: not saved before set-identity" '/# \[save: before the command\]$/d'                              s_rs_killed h_silent command 50 14 H x
 mut "restart: not saved after set-identity"  '/# \[save: after the command\]$/d'                               s_rs_killed h_silent read-back 62 4 H x
 mut "restart: saved without the demote"      '/# \[pending before the command\]$/d'                            s_rs_killed h_freeze20 command 60 14 G x
+# --test-page
+mut "test page: sent without Telegram set"   '/# \[test page: Telegram set\]$/ s/-z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID"/-n ""/'  s_tp_unset 'TELEGRAM_BOT_TOKEN=""'
+mut "test page: a refusal read as sent"      '/# \[test page: the answer\]$/ s/$rc -eq 0/0 -eq 0/'             s_tp_failed 'echo 7 > "$FK/tg.rc"' "no answer from api.telegram.org (curl exit 7)"
+mut "test page: writes into LOG_FILE"        '/# \[test page: nothing into LOG_FILE\]$/d'                      s_tp_sent
 if command -v flock > /dev/null 2>&1; then
     mut "the pause keeps the lock" 's/sleep "$CHECK_INTERVAL" 8>&- &/sleep "$CHECK_INTERVAL" \&/'                       s_lock_dies_with_daemon
 else

@@ -53,6 +53,8 @@ pages, the Telegram settings. Then check that the fence can read everything it n
 sudo /opt/solana-failover/solana-fd-holder.sh --check
 ```
 
+With Telegram set, send one test page and see it on your phone: `sudo /opt/solana-failover/solana-fd-holder.sh --test-page`.
+
 Start it. `DRY_RUN=true` is the default: it pages what it would do and does nothing.
 
 ```bash

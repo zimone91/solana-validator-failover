@@ -2199,9 +2199,14 @@ _alpenglow_gate_check() {
 }
 # _alpenglow_status_line — the standing status line, on the ♥ Heartbeat cadence (the _proof_status_line surface)
 _alpenglow_status_line() {
-    local _asl_s="${_alpenglow_gate_state:-undetermined}"
+    local _asl_s="${_alpenglow_gate_state:-undetermined}" _asl_do="this node never takes the staked identity automatically"
     [[ "$_asl_s" == "active" && -n "${_alpenglow_gate_slot:-}" ]] && _asl_s="active since slot ${_alpenglow_gate_slot}"
-    log_info "[alpenglow] tripwire: ${_asl_s}${_alpenglow_gate_tier:+ via ${_alpenglow_gate_tier}} | AG mode ON — this node never takes the staked identity automatically"
+    # Only the standby has an armed take (_ag_take_allowed): on an armed one the line says what the node does.
+    if declare -F _ag_take_allowed > /dev/null && [[ "${AG_ARMED_TAKE:-}" == "true" ]]; then   # [status line: armed]
+        _asl_do="this node is ARMED: it takes the staked identity by itself when every gate and the readiness margin allow it"
+        [[ "${DRY_RUN:-}" == "true" ]] && _asl_do="this node is ARMED but DRY_RUN=true: it takes nothing, it only reports when it would"
+    fi
+    log_info "[alpenglow] tripwire: ${_asl_s}${_alpenglow_gate_tier:+ via ${_alpenglow_gate_tier}} | AG mode ON — ${_asl_do}"
 }
 
 # ── [ag] shared block — BYTE-IDENTICAL in both daemons (AG-1; pinned by tests/test_alpenglow_tripwire.sh) ──

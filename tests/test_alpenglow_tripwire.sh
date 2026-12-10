@@ -497,6 +497,49 @@ fx_ctl nullval  out "absent 0 T2" 's/elif \.result\.value == null then "absent 0
 fx_ctl pending  out "pending 0 T2" 's/if \$y\[0\] == 0 then "pending 0"/if $y[0] == 0 then "bad"/' "$(fx_body "$B64_PENDING")"
 fx_ctl request  req1 "$(fx_run "$STANDBY" "$LIVE_MAINNET" | tr '|' '\n' | grep '^req1=' | cut -d= -f2-)" 's/\\"encoding\\":\\"base64\\"/\\"encoding\\":\\"jsonParsed\\"/' "$LIVE_MAINNET"
 
+# ── (20) the status line says what an ARMED standby does ─────────────────────────────────────────
+# The same function in both daemons: only a daemon with the armed take (_ag_take_allowed, the standby's) and
+# AG_ARMED_TAKE exactly "true" says it takes the identity by itself; every other node says it never does.
+echo ""; echo "─── (20) the status line: an armed standby says it takes the identity; unarmed and the primary say never ───"
+sl_run() {   # sl_run <script> <AG_ARMED_TAKE> <DRY_RUN> → the status line
+    (
+        set +e
+        SRC=$(mktemp); sed -n '1,/MAIN LOOP/p' "$1" > "$SRC"
+        # shellcheck disable=SC1090
+        source "$SRC" > /dev/null 2>&1; rm -f "$SRC"
+        AG_ARMED_TAKE="$2"; DRY_RUN="$3"
+        _alpenglow_gate_state=active; _alpenglow_gate_slot=459648000; _alpenglow_gate_tier=T2
+        log_info() { printf '%s\n' "$*"; }
+        _alpenglow_status_line
+    )
+}
+SL_HEAD="[alpenglow] tripwire: active since slot 459648000 via T2 | AG mode ON — "
+SL_NEVER="${SL_HEAD}this node never takes the staked identity automatically"
+SL_ARMED="${SL_HEAD}this node is ARMED: it takes the staked identity by itself when every gate and the readiness margin allow it"
+SL_DRY="${SL_HEAD}this node is ARMED but DRY_RUN=true: it takes nothing, it only reports when it would"
+sl_is() {   # sl_is <id> <script> <AG_ARMED_TAKE> <DRY_RUN> <the line> <what it shows>
+    local got; got=$(sl_run "$2" "$3" "$4")
+    [[ "$got" == "$5" ]] && ok "($1) $6" || bad "($1) $6: got '$got'"
+}
+sl_is 20a "$STANDBY" true  false "$SL_ARMED" "an armed standby says it takes the identity by itself"
+sl_is 20b "$STANDBY" false false "$SL_NEVER" "an unarmed standby: as before"
+sl_is 20c "$STANDBY" TRUE  false "$SL_NEVER" "AG_ARMED_TAKE=TRUE is not the literal true: not armed"
+sl_is 20d "$STANDBY" ""    false "$SL_NEVER" "AG_ARMED_TAKE empty: not armed"
+sl_is 20e "$STANDBY" true  true  "$SL_DRY"   "armed in DRY_RUN: it says it takes nothing"
+sl_is 20f "$PRIMARY" true  false "$SL_NEVER" "the primary has no armed take: AG_ARMED_TAKE=true changes nothing"
+sl_is 20g "$PRIMARY" false false "$SL_NEVER" "the primary: as before"
+sl_ctl() {   # sl_ctl <label> <script> <sed expr> <AG_ARMED_TAKE> <the line the real daemon gives>: the mutant gives another
+    local d m got; d=$(mktemp -d); m="$d/mutant.sh"
+    if mutate "$2" "$3" "$m"; then
+        got=$(sl_run "$m" "$4" false)
+        [[ -n "$got" && "$got" != "$5" ]] && ok "(20:$1) CONTROL: the mutant says '${got##*— }'" || bad "(20:$1) the control did not bite: '$got'"
+    fi
+    rm -rf "$d"
+}
+sl_ctl every-standby "$STANDBY" '/# \[status line: armed\]$/ s/ && \[\[ "${AG_ARMED_TAKE:-}" == "true" \]\]//' false "$SL_NEVER"
+sl_ctl the-primary   "$PRIMARY" '/# \[status line: armed\]$/ s/declare -F _ag_take_allowed > \/dev\/null && //' true "$SL_NEVER"
+sl_ctl never-armed   "$STANDBY" '/# \[status line: armed\]$/ s/== "true"/== "never"/' true "$SL_ARMED"
+
 # the harness's banner (6.3.1 fix round 7 — the delta panel 6's H4): the same RESULTS lines, and a network client the
 # net guard failed makes this suite FAIL standalone too, not only under run_all's stage (4)
 results_banner
