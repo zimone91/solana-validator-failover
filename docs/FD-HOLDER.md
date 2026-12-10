@@ -122,6 +122,8 @@ it. Arm one spare only.
   needs it.
 - The validator must be started as `firedancer run ...`: with an option before `run` the fence would report it as a viewer.
 - `fd-viewers-off` expects Firedancer's default memory mount, `/mnt/.fd`.
+- After you change Firedancer's network provider (XDP or sockets), remove the old run's files from `/mnt/.fd/.huge` while Firedancer is stopped. They
+  hold memory the new layout needs, and Firedancer then fails to start with ENOMEM.
 
 ## Test results
 

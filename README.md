@@ -98,7 +98,7 @@ Those runs, and the test pair's later move to `4.5.0-beta.0`, are listed in [doc
 
 - `agave-validator` (or Jito-Solana), `jq`, `curl`, `systemd`, run as root.
 - Two nodes sharing the same **staked** keypair, each with its own **unique unstaked** keypair. The staked keypair file has to be on the disk of **both** nodes, and that includes a spare that only pages: the installer stops without it, and each daemon reads the staked pubkey from that file when it starts and exits if it cannot.
-- The installer offers two validator types: `agave`, which covers Jito-Solana, and `frankendancer`, which it marks experimental. Firedancer is not offered.
+- The installer offers two validator types: `agave`, which covers Jito-Solana, and `frankendancer`, which it marks experimental. Full Firedancer is not offered: a holder that runs it is set up by hand, with its own fence ([docs/FD-HOLDER.md](docs/FD-HOLDER.md)).
 - The live drills ran on Ubuntu 22.04 and 24.04, on bare metal. CI runs the suites on bash 3.2 and 5.2.
 
 ## Install (one command)
