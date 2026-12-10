@@ -25,6 +25,10 @@
 # (re)started validator boots unstaked. A tenure remembers FD_UNIT's MainPID; when the identity or a gauge cannot be read, or a
 # demote has failed, the fence reads it again, and a different one (0 included) ends the tenure with a page: no demote, no kill.
 #
+# A restart of the fence does not restart the clocks: while staked, its tenure (every timer, a pending demote, FD_UNIT's MainPID)
+# is saved to $STATE_DIR/tenure at the end of each cycle. A fence that starts again takes it up when it was saved at most 15 s ago,
+# in this boot, and FD_UNIT still has that MainPID; otherwise it starts anew and logs why.
+#
 # Viewers: another process of FD_BIN, such as a `firedancer watch` left open in somebody's ssh session, keeps the memory of a
 # dead validator run allocated, and every automatic restart then fails (ENOMEM) until it is closed. While staked, the fence
 # looks for one once a minute, with the heartbeat, and pages. It never signals it.
@@ -69,6 +73,7 @@ TELEGRAM_CHAT_ID=""
 FDH_CGROUP_ROOT=/sys/fs/cgroup              # where the unit's cgroup lives (the tests point it at a fake tree)
 FDH_PROC_ROOT=/proc                          # where the processes are listed (the tests point it at a fake tree)
 FDH_FAIL_PAGE_SECS=60                        # a demote or a kill that keeps failing pages at most this often
+FDH_RESTORE_MAX_SECS=15                      # the oldest saved tenure a restarted fence takes up: RestartSec plus a slow stop
 FDH_PUBKEY_RE='^[1-9A-HJ-NP-Za-km-z]{32,44}$'
 
 # ========================= STATE =============================================
@@ -94,6 +99,7 @@ fdh_reset_tenure() {   # everything that belongs to one staked tenure
     FDH_OTHER_FAILS=0                        # failed attempts that did not time out (ON_DEMOTE_FAIL=kill)
     FDH_HOLDER_PID=""                        # rule R: the validator's MainPID when the tenure began ("" = the rule is off)
     FDH_DRY_PAGED_AT=""; FDH_HELD_PAGED_AT=""; FDH_VIEWER_PAGED_AT=""
+    FDH_SAVE_WARNED=""                       # 1 = this tenure could not be saved, and the log has said so
 }
 fdh_reset_tenure
 
@@ -405,6 +411,7 @@ fdh_new_tenure() {   # <now>: the node became staked
 
 fdh_leave_staked() {   # <why>: everything is cleared; a node that is not staked never acts
     [[ "$FDH_LAST_KNOWN" == staked ]] && log_info "the node is not staked ($1): the fence is idle"
+    rm -f -- "$STATE_DIR/tenure" 2>/dev/null 8>&-                                    # [leave: the saved tenure goes]
     fdh_reset_tenure
     FDH_LAST_KNOWN=not-staked
 }
@@ -631,6 +638,86 @@ fdh_viewer_watch() {   # <now>: while staked, once a minute - a page while a vie
     fdh_page "FD HOLDER: VIEWER OPEN" "$FDH_VIEWERS: the validator cannot restart after a crash until $until_closed"
 }
 
+# ========================= THE SAVED TENURE ==================================
+# A fence that dies in the middle of a tenure (a crash, a restart of its unit) must not restart the clocks. At the end of every
+# cycle of a node last seen staked, the tenure goes to $STATE_DIR/tenure (on /run, so a reboot drops it); fdh_leave_staked
+# removes it. A new file beside it, then mv, so that it is never half written. A write that fails changes nothing else.
+fdh_save_tenure() {
+    local f="$STATE_DIR/tenure" boot=""
+    [[ "$FDH_LAST_KNOWN" == staked ]] || return 0                                   # [save: staked only]
+    IFS= read -r boot 2>/dev/null < "$FDH_PROC_ROOT/sys/kernel/random/boot_id"
+    { printf '%s=%s\n' boot "$boot" pid "${FDH_HOLDER_PID:-0}" saved "$(mono_now)" start "$FDH_TENURE_START" v "$FDH_V_VAL" \
+          v_rise "$FDH_V_RISE" v_rose "$FDH_V_ROSE" f "$FDH_F_VAL" f_rise "$FDH_F_RISE" unreadable "${FDH_UNREADABLE_SINCE:--}" \
+          pending "${FDH_PENDING:--}" > "$f.tmp" && mv -f -- "$f.tmp" "$f" 8>&-; } 2>/dev/null && return 0
+    [[ -z "$FDH_SAVE_WARNED" ]] || return 0                                         # [save: one warning a tenure]
+    FDH_SAVE_WARNED=1
+    log_warn "cannot write the tenure file $f: if the fence restarts now, every timer starts from zero"
+}
+
+# Once, before the first cycle: the tenure of the fence that ran before is taken up when its file is complete and well formed, from
+# this boot, about the validator process still running, and at most FDH_RESTORE_MAX_SECS old. An older file may hide a healthy
+# stretch nobody saw, and then an old timer and one unreadable reading would demote a healthy node. Otherwise the fence starts
+# anew, and the log says why. The file is parsed, never sourced: a value reaches bash arithmetic only after its form is checked.
+fdh_restore_tenure() {
+    local f="$STATE_DIR/tenure" key var line why="" i=0 cur="" now age
+    local t_boot="" t_pid="" t_saved="" t_start="" t_v="" t_v_rise="" t_v_rose="" t_f="" t_f_rise="" t_unreadable="" t_pending=""
+    local re_num='^(0|[1-9][0-9]{0,8})$' re_gauge='^(0|[1-9][0-9]{0,19})?$' re_boot='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    [[ -e "$f" ]] || return 0
+    if [[ -f "$f" && -r "$f" ]]; then
+        {
+            for key in boot pid saved start v v_rise v_rose f f_rise unreadable pending; do
+                i=$(( i + 1 )); line=""
+                IFS= read -r line && [[ "$line" == "$key="* ]] || { why="line $i is not $key=..."; break; }
+                printf -v "t_$key" '%s' "${line#*=}"
+            done
+            line=""
+            [[ -z "$why" ]] && { IFS= read -r line || [[ -n "$line" ]]; } && why="it has more lines than the fence writes"
+        } < "$f"
+    else why="it is not a file that can be read"
+    fi
+    if [[ -z "$why" ]]; then
+        for key in pid saved start v_rise f_rise; do
+            var=t_$key
+            [[ "${!var}" =~ $re_num ]] || why="the value of $key has the wrong form"                    # [restore: numbers]
+        done
+        [[ "$t_boot" =~ $re_boot ]] || why="the value of boot has the wrong form"
+        [[ "$t_v" =~ $re_gauge ]] || why="the value of v has the wrong form"
+        [[ "$t_f" =~ $re_gauge ]] || why="the value of f has the wrong form"
+        [[ "$t_v_rose" == [01] ]] || why="the value of v_rose has the wrong form"
+        [[ "$t_unreadable" == - || "$t_unreadable" =~ $re_num ]] || why="the value of unreadable has the wrong form"
+        [[ "$t_pending" == [-GHVF] ]] || why="the value of pending has the wrong form"
+    fi
+    if [[ -z "$why" ]]; then
+        IFS= read -r cur 2>/dev/null < "$FDH_PROC_ROOT/sys/kernel/random/boot_id"
+        now=$(mono_now)
+        age=$(( now - t_saved ))
+        if [[ "$t_boot" != "$cur" ]]; then why="it is from another boot"
+        elif (( t_pid == 0 )); then why="it names no MainPID of $FD_UNIT"
+        elif (( age < 0 )); then why="it was saved in the future"
+        elif (( age > FDH_RESTORE_MAX_SECS )); then why="it was saved $age s ago, more than $FDH_RESTORE_MAX_SECS s"
+        else
+            fdh_read_main_pid
+            [[ "$FDH_MAIN_PID" == "$t_pid" ]] || why="the MainPID of $FD_UNIT is ${FDH_MAIN_PID:-not readable}, the tenure's was $t_pid"   # [restore: the same validator]
+        fi
+    fi
+    if [[ -n "$why" ]]; then
+        log_info "the saved tenure is not taken up: $why"
+        return 0
+    fi
+    fdh_reset_tenure
+    FDH_LAST_KNOWN=staked
+    FDH_HOLDER_PID=$t_pid
+    FDH_TENURE_START=$t_start
+    FDH_V_VAL=$t_v; FDH_V_RISE=$t_v_rise; FDH_V_ROSE=$t_v_rose
+    FDH_F_VAL=$t_f; FDH_F_RISE=$t_f_rise
+    [[ "$t_unreadable" == - ]] || FDH_UNREADABLE_SINCE=$t_unreadable                   # [restore: unreadable]
+    if [[ "$t_pending" != - ]]; then
+        FDH_PENDING=$t_pending
+        FDH_RUNG_TEXT="$t_pending: pending from before the fence restarted"
+    fi
+    log_info "the fence restarted after $age s: the tenure and its timers go on"      # FDH_CYCLE_END stays empty: G is about a frozen host
+}
+
 # ========================= ONE CYCLE =========================================
 fdh_heartbeat() {   # <now>: one line a minute; while staked, the look for viewers comes with it, after the rungs
     local tenure=- va=- fa=- holds=none
@@ -666,6 +753,7 @@ fdh_cycle() {
         fi
     fi
     fdh_heartbeat "$(mono_now)"
+    fdh_save_tenure                                                                 # [save: at the end of a cycle]
     FDH_CYCLE_END=$(mono_now)
 }
 
@@ -739,6 +827,7 @@ fdh_main() {   # no argument: the daemon; --check: one read-only look, then exit
     fdh_single_instance           # exits 3 when another copy runs
     fdh_startup_checks            # exits 1 on a bad setting
     fdh_banner
+    fdh_restore_tenure            # [restore: before the first cycle]
     fdh_loop
 }
 

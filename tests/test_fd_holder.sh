@@ -26,6 +26,8 @@
 #   (18) --check: one read-only look - its lines, CHECK OK or CHECK NOT OK, the exit status; nothing run, written or paged
 #   (19) a viewer (another process of FD_BIN) on a staked node: a page per ALERT_THROTTLE, never a signal
 #   (20) the helpers: systemd/fd-viewers-off on a fake process list closes viewers only while no FD runs; both parse
+#   (21) a restarted fence goes on with the tenure from $STATE_DIR/tenure: every timer, a pending demote, rule R; a file too old,
+#        from another boot, about another process, cut or malformed -> a fresh tenure, and the log says why
 #
 # harness: tests/lib/harness.sh - ok/bad + banners, paths, load_seam, mutate().
 set +e
@@ -43,6 +45,8 @@ UPK=11111111111111111111111111111111
 SPK=11111111111111111111111111111112
 OPK=11111111111111111111111111111113
 ULONG_MAX=18446744073709551615
+BOOT1=00000000-0000-4000-8000-000000000001   # this boot, and another one
+BOOT2=00000000-0000-4000-8000-000000000002
 
 # ── the world ─────────────────────────────────────────────────────────────────────────────────────────────────
 world() {   # world <daemon> <scenario> [args...] -> the scenario's verdict (its last output line: "pass: ..." or "FAIL: ...")
@@ -64,7 +68,8 @@ check() {   # check <label> <daemon> <scenario> [args...]
     esac
 }
 sim_setup() {
-    mkdir -p "$FK/state" "$FK/proc" "$FK/cg/system.slice/firebam.service"
+    mkdir -p "$FK/state" "$FK/proc/sys/kernel/random" "$FK/cg/system.slice/firebam.service"
+    printf '%s\n' "$BOOT1" > "$FK/proc/sys/kernel/random/boot_id"
     printf '4242\n4243\n' > "$FK/cg/system.slice/firebam.service/cgroup.procs"
     cat > "$FK/fdbin" <<'EOS'
 #!/bin/bash
@@ -911,6 +916,129 @@ s_voff_other_binary() {
     run_voff "$1"
     [[ $VOFF_RC == 0 && -z "$(signals)" ]] && echo "pass: another binary that maps the same files: not touched" || echo "FAIL: $(voff_why)"
 }
+# ── (21) a restarted fence goes on with the tenure ────────────────────────────────────────────────────────────
+# A fence is a process of its own: fdh_main (the lock, the start checks, the restore), then its cycles. Here it is a subshell, so what
+# it keeps in memory dies with it and only the files stay (the state directory, the log, the pages). These hooks give the gauges as a
+# function of the offset alone, so the validator is the same before and after a restart.
+fence() {   # fence <from> <to> <hook>: a fence starts at +<from>, runs a cycle every CHECK_INTERVAL up to +<to>, then dies; sets FIRST
+    FENCE_TO=$2; FENCE_HOOK=$3; FIRST=""
+    SIM_NOW=$(( T0 + $1 ))
+    rm -f "$FK/first"
+    ( fdh_load_env() { :; }
+      fdh_loop() { drive "$FENCE_TO" "$FENCE_HOOK"; printf '%s\n' "$FIRST" > "$FK/first"; }
+      fdh_main ) > /dev/null 2>&1
+    [[ -f "$FK/first" ]] || { echo "FAIL: the fence did not run its cycles: $(grep -m1 ERROR "$FK/log" | cut -c1-120)"; exit 0; }
+    FIRST=$(cat "$FK/first")
+}
+h_vstop40() { V=$(( 1000 + ($1 < 40 ? $1 : 40) )); F=$(( 2000 + $1 )); }    # the vote gauge rose last at +40
+h_fstop40() { V=$(( 1000 + $1 )); F=$(( 2000 + ($1 < 40 ? $1 : 40) )); }    # the root rose last at +40
+h_vnever()  { V=1000; F=$(( 2000 + $1 )); }                                   # no vote at all
+h_vjump()   { h_vstop40 "$1"; (( $1 >= 69 )) && V=1069; }                     # one more vote at +69
+h_fjump()   { h_fstop40 "$1"; (( $1 >= 69 )) && F=2069; }                     # one more root step at +69
+s_rs_resumes() {   # s_rs_resumes <hook> <dies after> <back at> <demote at> <rung> <label> [assignment]
+    start_world
+    [[ -n "${7:-}" ]] && eval "$7"
+    fence 0 "$2" "$1"; local before; before=$(ncalls)
+    fence "$3" $(( $3 + 60 )) "$1"
+    [[ "$before" == 0 && "$FIRST" == "$4" && "$(ncalls)" == 1 ]] && grep -q "rung $5" "$FK/pages" \
+        && grep -q "the fence restarted after $(( $3 - $2 )) s: the tenure and its timers go on" "$FK/log" \
+        && echo "pass: $6: demote (rung $5) at +$4 s" \
+        || echo "FAIL: $6: calls before the restart $before, first demote at ${FIRST:-never} (want $4)"
+}
+s_rs_frozen() {   # FD answers nothing from +20 (no RPC, no metrics); the fence dies after +40 and is back at +43: H counts from +20
+    start_world; VOTE_STALL_SECS=600; ROOT_STALL_SECS=600
+    fence 0 40 h_silent; local before; before=$(ncalls)
+    fence 43 90 h_silent
+    [[ "$before" == 0 && "$FIRST" == 51 && "$(ncalls)" == 1 ]] && grep -q 'rung H' "$FK/pages" \
+        && echo "pass: FD silent from +20, the fence restarted at +43: H demotes at +51, 31 s into the silence" \
+        || echo "FAIL: calls before the restart $before, first demote at ${FIRST:-never} (want 51, rung H)"
+}
+s_rs_healthy() {
+    start_world
+    fence 0 28 h_rise; fence 31 151 h_rise
+    [[ "$(ncalls)" == 0 && "$(nsysact)" == 0 && "$(grep -c . "$FK/pages")" == 0 ]] && grep -q 'the tenure and its timers go on' "$FK/log" \
+        && echo "pass: a healthy node, the fence restarted: no demote, no page in the 120 s after" \
+        || echo "FAIL: calls $(ncalls) (first at ${FIRST:-never}), pages $(grep -c . "$FK/pages")"
+}
+s_rs_rose_while_down() {   # s_rs_rose_while_down <hook> <rung>: the stalled gauge rises once more, at +69, while the fence is down
+    start_world
+    fence 0 68 "$1"; fence 71 130 "$1"
+    [[ "$FIRST" == 101 ]] && grep -q "rung $2" "$FK/pages" && grep -q 'the tenure and its timers go on' "$FK/log" \
+        && echo "pass: the gauge rose while the fence was down: no demote at the restart, rung $2 30 s after it (+101)" \
+        || echo "FAIL: rung $2: first demote at ${FIRST:-never} (want 101)"
+}
+s_rs_pending() {   # the demote fails at +10, the fence restarts; set-identity works again and the gauges look fine
+    start_world; ROOT_STALL_SECS=10; rm -f "$FK/fdbin.effect"; echo 1 > "$FK/fdbin.rc"
+    fence 0 10 h_f_flat; local before; before=$(ncalls)
+    echo unstaked > "$FK/fdbin.effect"; rm -f "$FK/fdbin.rc"
+    fence 13 13 h_rise
+    [[ "$before" == 1 && "$(ncalls)" == 2 && "$(npage "FD HOLDER DEMOTED")" == 1 ]] && grep -q 'rung F: pending from before the fence restarted' "$FK/pages" \
+        && echo "pass: a failed demote survives the restart: retried in the first cycle" \
+        || echo "FAIL: attempts before the restart $before, in all $(ncalls) (want 2), DEMOTED pages $(npage "FD HOLDER DEMOTED")"
+}
+h_silent_new_pid() { h_silent "$1"; (( $1 >= 40 )) && echo 2000 > "$FK/mainpid"; }
+s_rs_rule_r() {   # silent from +20, the fence restarted at +31, the validator gets a new main process at +40
+    start_world; VOTE_STALL_SECS=600; ROOT_STALL_SECS=600
+    fence 0 28 h_silent_new_pid; fence 31 120 h_silent_new_pid
+    [[ "$(ncalls)" == 0 && "$(nrestarted)" == 1 ]] && grep -q 'the tenure and its timers go on' "$FK/log" \
+        && echo "pass: the restored tenure keeps rule R: the validator restarts at +40 - no demote, one page" \
+        || echo "FAIL: calls $(ncalls) (first at ${FIRST:-never}), RESTARTED pages $(nrestarted)"
+}
+rs_edit() { sed "$1" "$FK/state/tenure" > "$FK/t" && mv "$FK/t" "$FK/state/tenure"; }
+rs_code() { rs_edit "s|^v_rise=.*|v_rise=a[\$(touch $FK/ran)]|"; }   # a value that would run a command if it reached arithmetic
+nfresh() { local n; n=$(grep -c 'the saved tenure is not taken up: ' "$FK/log" 2>/dev/null); printf '%s' "${n:-0}"; }
+s_rs_fresh() {   # s_rs_fresh <what happens while the fence is down> <back at> <what the reason says>: a new tenure, one INFO line
+    start_world
+    fence 0 68 h_vstop40
+    eval "$1"
+    fence "$2" $(( $2 + 60 )) h_vstop40
+    [[ "$FIRST" == $(( $2 + 30 )) && "$(nfresh)" == 1 && ! -e "$FK/ran" ]] && grep -q "\[INFO\] the saved tenure is not taken up: .*$3" "$FK/log" && ! grep -q 'timers go on' "$FK/log" \
+        && echo "pass: '$3': a new tenure at +$2, the demote 30 s later" \
+        || echo "FAIL: '$3': first demote at ${FIRST:-never} (want $(( $2 + 30 ))), $([[ -e "$FK/ran" ]] && echo "the value RAN, ")reason lines $(nfresh): $(grep -m1 'saved tenure' "$FK/log" | cut -c22-160)"
+}
+s_rs_no_file() {
+    start_world
+    fence 0 68 h_vstop40; rm -f "$FK/state/tenure"; fence 71 131 h_vstop40
+    [[ "$FIRST" == 101 && "$(nfresh)" == 0 ]] && ! grep -q 'timers go on' "$FK/log" && echo "pass: no file: a new tenure, and no line about it" \
+        || echo "FAIL: first demote at ${FIRST:-never} (want 101), reason lines $(nfresh)"
+}
+s_rs_file_form() {
+    drive 4 h_rise
+    local want="boot=$BOOT1 pid=1000 saved=$(( T0 + 4 )) start=$T0 v=1004 v_rise=$(( T0 + 4 )) v_rose=1 f=2004 f_rise=$(( T0 + 4 )) unreadable=- pending=- " got
+    got=$(tr '\n' ' ' < "$FK/state/tenure" 2>/dev/null)
+    [[ "$got" == "$want" && ! -e "$FK/state/tenure.tmp" ]] && echo "pass: the eleven lines in order, saved at the end of the cycle; no temporary file left" \
+        || echo "FAIL: [$got]"
+}
+s_rs_only_staked() {
+    local r="" f="$FK/state/tenure"
+    echo unstaked > "$FK/identity"; drive 20 h_rise
+    [[ -e "$f" ]] && r="$r [unstaked: a file]"
+    echo staked > "$FK/identity"; drive 40 h_rise
+    [[ -s "$f" ]] || r="$r [staked: no file]"
+    echo unstaked > "$FK/identity"; drive 50 h_rise
+    [[ -e "$f" ]] && r="$r [read unstaked: the file stayed]"
+    echo staked > "$FK/identity"; ROOT_STALL_SECS=10; drive 80 h_f_flat
+    [[ "$(npage "FD HOLDER DEMOTED")" == 1 ]] || r="$r [no demote]"
+    [[ -e "$f" ]] && r="$r [demoted: the file stayed]"
+    [[ -z "$r" ]] && echo "pass: a file only while staked: none before, written while staked, gone when the node leaves staked (read, or demoted)" \
+        || echo "FAIL:$r"
+}
+s_rs_unwritable() {   # STATE_DIR is a file: nothing can be written into it
+    : > "$FK/notadir"; STATE_DIR="$FK/notadir"
+    drive 80 h_vstop40
+    local n1 n2; n1=$(grep -c 'cannot write the tenure file' "$FK/log")
+    echo staked > "$FK/identity"; drive 120 h_rise
+    n2=$(grep -c 'cannot write the tenure file' "$FK/log")
+    [[ "$FIRST" == 70 && "$n1" == 1 && "$n2" == 2 ]] && grep -q 'WARN.*cannot write the tenure file' "$FK/log" \
+        && echo "pass: STATE_DIR not writable: the fence works (demote at +70), one WARN in each tenure" \
+        || echo "FAIL: first demote at ${FIRST:-never} (want 70), warnings $n1 then $n2 (want 1, then 2)"
+}
+s_rs_dry() {
+    start_world; DRY_RUN=true
+    fence 0 68 h_vstop40; fence 71 71 h_vstop40
+    [[ "$(npage "[DRY RUN] WOULD DEMOTE")" == 1 && "$(ncalls)" == 0 ]] && grep -q 'rung V' "$FK/pages" \
+        && echo "pass: DRY_RUN restores the same: WOULD DEMOTE in the first cycle, +71" || echo "FAIL: WOULD DEMOTE pages $(npage "[DRY RUN] WOULD DEMOTE")"
+}
 
 # ── run ───────────────────────────────────────────────────────────────────────────────────────────────────────
 echo ""; echo "─── (1) V: our votes stop appearing in reward certificates ───"
@@ -1108,6 +1236,36 @@ check "(20c) control: a tile runs" "$FDH" s_voff_fd_runs "$VOFF" run1
 check "(20d) control: configure" "$FDH" s_voff_configure "$VOFF"
 check "(20e) control: maps nothing" "$FDH" s_voff_unmapped "$VOFF"
 check "(20f) control: another binary" "$FDH" s_voff_other_binary "$VOFF"
+echo ""; echo "─── (21) a restarted fence goes on with the tenure ───"
+check "(21a) a vote stall" "$FDH" s_rs_resumes h_vstop40 68 71 71 V "the fence dies 28 s into a vote stall, back 3 s later"
+check "(21a) back after 15 s" "$FDH" s_rs_resumes h_vstop40 68 83 83 V "back after 15 s, the most a restore allows"
+check "(21a) a vote seen before" "$FDH" s_rs_resumes h_vstop40 68 71 71 V "a vote seen before the restart arms V, whatever ARM_SECS" ARM_SECS=90
+check "(21b) no vote yet" "$FDH" s_rs_resumes h_vnever 28 31 31 V "no vote in the tenure yet: ARM_SECS counts from its start"
+check "(21c) a root stall" "$FDH" s_rs_resumes h_fstop40 68 71 71 F "a root stall"
+check "(21d) FD frozen" "$FDH" s_rs_frozen
+check "(21e) a healthy node" "$FDH" s_rs_healthy
+check "(21f) a vote while down" "$FDH" s_rs_rose_while_down h_vjump V
+check "(21f) a root step while down" "$FDH" s_rs_rose_while_down h_fjump F
+check "(21g) a pending demote" "$FDH" s_rs_pending
+check "(21h) rule R after" "$FDH" s_rs_rule_r
+check "(21i) 16 s old" "$FDH" s_rs_fresh ':' 84 "saved 16 s ago"
+check "(21i) another boot" "$FDH" s_rs_fresh 'printf "%s\n" "$BOOT2" > "$FK/proc/sys/kernel/random/boot_id"' 71 "another boot"
+check "(21i) another MainPID" "$FDH" s_rs_fresh 'echo 2000 > "$FK/mainpid"' 71 "is 2000"
+check "(21i) MainPID unreadable" "$FDH" s_rs_fresh ': > "$FK/mainpid.fail"' 71 "not readable"
+check "(21i) a cut file" "$FDH" s_rs_fresh 'head -n 7 "$FK/state/tenure" > "$FK/t" && mv "$FK/t" "$FK/state/tenure"' 71 "line 8"
+check "(21i) cut inside a line" "$FDH" s_rs_fresh 'head -c $(( $(wc -c < "$FK/state/tenure") - 2 )) "$FK/state/tenure" > "$FK/t" && mv "$FK/t" "$FK/state/tenure"' 71 "line 11"
+check "(21i) a line too many" "$FDH" s_rs_fresh 'echo extra=1 >> "$FK/state/tenure"' 71 "more lines"
+check "(21i) a number with a letter" "$FDH" s_rs_fresh 'rs_edit "s/^v_rise=.*/v_rise=12x/"' 71 "v_rise"
+check "(21i) code in a value" "$FDH" s_rs_fresh rs_code 71 "v_rise"
+check "(21i) a gauge too long" "$FDH" s_rs_fresh 'rs_edit "s/^v=.*/v=184467440737095516150/"' 71 "of v has"
+check "(21i) pending of no rung" "$FDH" s_rs_fresh 'rs_edit "s/^pending=.*/pending=X/"' 71 "pending"
+check "(21i) no MainPID saved" "$FDH" s_rs_fresh 'rs_edit "s/^pid=.*/pid=0/"' 71 "no MainPID"
+check "(21i) saved in the future" "$FDH" s_rs_fresh 'rs_edit "s/^saved=.*/saved=$(( T0 + 500 ))/"' 71 "in the future"
+check "(21i) control: no file" "$FDH" s_rs_no_file
+check "(21j) the file" "$FDH" s_rs_file_form
+check "(21k) only while staked" "$FDH" s_rs_only_staked
+check "(21l) not writable" "$FDH" s_rs_unwritable
+check "(21m) DRY_RUN" "$FDH" s_rs_dry
 
 # ── (M) mutants: each rule broken on a copy of the daemon, and the scenario that holds it must turn red ───────
 # A mutant counts only when it parses and its scenario answers FAIL: (a mutant that merely crashes the world is "no verdict", a red).
@@ -1175,6 +1333,28 @@ mut "viewer: looked for unstaked" '/# \[viewers: staked only\]$/ s/\[\[ "$FDH_LA
 mut "viewer: a page every minute" '/# \[viewer: throttle\]$/d'                                                          s_viewer_paged
 mut "viewer: throttle outlives the tenure" 's/; FDH_VIEWER_PAGED_AT=""$//'                                              s_viewer_next_tenure
 mut "viewer: no time limit"       's/timeout -k 1 3 "$BASH" -c/"$BASH" -c/'                                             s_viewer_once_a_minute
+# the saved tenure
+mut "restart: nothing restored"         '/# \[restore: before the first cycle\]$/d'                            s_rs_resumes h_vstop40 68 71 71 V x
+mut "restart: nothing saved"            '/# \[save: at the end of a cycle\]$/d'                                s_rs_resumes h_vstop40 68 71 71 V x
+mut "restart: the tenure begins anew"   's/FDH_TENURE_START=$t_start/FDH_TENURE_START=$now/'                   s_rs_resumes h_vnever 28 31 31 V x
+mut "restart: the vote timer restarts"  's/FDH_V_RISE=$t_v_rise/FDH_V_RISE=$now/'                              s_rs_resumes h_vstop40 68 71 71 V x
+mut "restart: the vote seen forgotten"  's/FDH_V_ROSE=$t_v_rose/FDH_V_ROSE=0/'                                 s_rs_resumes h_vstop40 68 71 71 V x ARM_SECS=90
+mut "restart: the vote value forgotten" 's/FDH_V_VAL=$t_v;/FDH_V_VAL="";/'                                     s_rs_rose_while_down h_vjump V
+mut "restart: the root timer restarts"  's/FDH_F_RISE=$t_f_rise/FDH_F_RISE=$now/'                              s_rs_resumes h_fstop40 68 71 71 F x
+mut "restart: the root value forgotten" 's/FDH_F_VAL=$t_f;/FDH_F_VAL="";/'                                     s_rs_rose_while_down h_fjump F
+mut "restart: the silence forgotten"    '/# \[restore: unreadable\]$/d'                                         s_rs_frozen
+mut "restart: the pending demote lost"  's/FDH_PENDING=$t_pending/FDH_PENDING=""/'                             s_rs_pending
+mut "restart: rule R lost"              's/FDH_HOLDER_PID=$t_pid/FDH_HOLDER_PID=""/'                           s_rs_rule_r
+mut "restart: any age"                  's/(( age > FDH_RESTORE_MAX_SECS ))/(( 0 ))/'                          s_rs_fresh ':' 84 "saved 16 s ago"
+mut "restart: 15 s is too old"          's/(( age > FDH_RESTORE_MAX_SECS ))/(( age >= FDH_RESTORE_MAX_SECS ))/' s_rs_resumes h_vstop40 68 83 83 V x
+mut "restart: saved in the future"      's/(( age < 0 ))/(( 0 ))/'                                             s_rs_fresh 'rs_edit "s/^saved=.*/saved=$(( T0 + 500 ))/"' 71 "in the future"
+mut "restart: another boot"             's/"$t_boot" != "$cur"/"" != ""/'                                      s_rs_fresh 'printf "%s\n" "$BOOT2" > "$FK/proc/sys/kernel/random/boot_id"' 71 "another boot"
+mut "restart: another MainPID"          '/# \[restore: the same validator\]$/d'                                s_rs_fresh 'echo 2000 > "$FK/mainpid"' 71 "is 2000"
+mut "restart: an unread MainPID"        '/# \[restore: the same validator\]$/ s/"$FDH_MAIN_PID" == "$t_pid"/-z "$FDH_MAIN_PID" || "$FDH_MAIN_PID" == "$t_pid"/'  s_rs_fresh ': > "$FK/mainpid.fail"' 71 "not readable"
+mut "restart: numbers not checked"      '/# \[restore: numbers\]$/d'                                           s_rs_fresh rs_code 71 "v_rise"
+mut "restart: the file kept"            '/# \[leave: the saved tenure goes\]$/d'                               s_rs_only_staked
+mut "restart: saved when not staked"    '/# \[save: staked only\]$/d'                                          s_rs_only_staked
+mut "restart: a warning every cycle"    '/# \[save: one warning a tenure\]$/d'                                 s_rs_unwritable
 if command -v flock > /dev/null 2>&1; then
     mut "the pause keeps the lock" 's/sleep "$CHECK_INTERVAL" 8>&- &/sleep "$CHECK_INTERVAL" \&/'                       s_lock_dies_with_daemon
 else
