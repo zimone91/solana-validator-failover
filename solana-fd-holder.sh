@@ -16,7 +16,10 @@
 #      began; held (a page instead) while the vote account is inadmissible or the node is not in the epoch's stake set
 #   F  the root has not advanced for ROOT_STALL_SECS
 # Bound: B = max(VOTE_STALL_SECS, ROOT_STALL_SECS, UNREADABLE_SECS, GAP_SECS, ARM_SECS) + CHECK_INTERVAL + DEMOTE_TIMEOUT
-# seconds. The spare's AG_TAKE_MARGIN_SLOTS must cover it: ceil(5 x B) + 8 slots (printed at start).
+# seconds, with ON_DEMOTE_FAIL=page; with kill, 4 s more: after a command that timed out, one read of the identity (2 s), then
+# the kill and its check (2 s). With page, B holds while set-identity answers within DEMOTE_TIMEOUT: a frozen validator cannot be
+# demoted, but it cannot vote either, and the retried command works once it wakes.
+# The spare's AG_TAKE_MARGIN_SLOTS must cover B: ceil(5 x B) + 8 slots (printed at start and by --check).
 #
 # Rule R, a restarted validator is not a hung holder: the staked key lives only in the memory of the running process, and a
 # (re)started validator boots unstaked. A tenure remembers FD_UNIT's MainPID; when the identity or a gauge cannot be read, or a
@@ -299,19 +302,22 @@ fdh_bound() {   # sets FDH_B, the bound in seconds, and FDH_SLOTS, the margin th
     local m=$VOTE_STALL_SECS x
     for x in $ROOT_STALL_SECS $UNREADABLE_SECS $GAP_SECS $ARM_SECS; do (( x > m )) && m=$x; done
     FDH_B=$(( m + CHECK_INTERVAL + DEMOTE_TIMEOUT ))
+    [[ "$ON_DEMOTE_FAIL" == kill ]] && FDH_B=$(( FDH_B + 2 + 2 ))     # [bound: kill] one read after a timed-out command, then the kill
     FDH_SLOTS=$(( 5 * FDH_B + 8 ))
 }
 
 fdh_banner() {
-    local tg=empty
+    local tg=empty kill_part=""
     fdh_bound
+    [[ "$ON_DEMOTE_FAIL" == kill ]] && kill_part=" + 2 (one read) + 2 (the kill)"
     [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] && tg="set"
     log_info "=== FD holder fence (solana-fd-holder.sh) starting ==="
     log_info "FD_BIN=$FD_BIN FD_CONFIG=$FD_CONFIG FD_UNIT=$FD_UNIT UNSTAKED_KEYPAIR=$UNSTAKED_KEYPAIR"
     log_info "staked ${STAKED_PUBKEY:0:4}… unstaked ${FDH_UNSTAKED_PUBKEY:0:4}… VOTE_PUBKEY=$VOTE_PUBKEY LOCAL_RPC=$LOCAL_RPC METRICS_URL=$METRICS_URL"
     log_info "CHECK_INTERVAL=$CHECK_INTERVAL VOTE_STALL_SECS=$VOTE_STALL_SECS ROOT_STALL_SECS=$ROOT_STALL_SECS UNREADABLE_SECS=$UNREADABLE_SECS GAP_SECS=$GAP_SECS ARM_SECS=$ARM_SECS DEMOTE_TIMEOUT=$DEMOTE_TIMEOUT"
     log_info "DRY_RUN=$DRY_RUN ON_DEMOTE_FAIL=$ON_DEMOTE_FAIL ALERT_THROTTLE=$ALERT_THROTTLE LOG_FILE=$LOG_FILE STATE_DIR=$STATE_DIR Telegram=$tg"
-    log_info "bound B = max($VOTE_STALL_SECS, $ROOT_STALL_SECS, $UNREADABLE_SECS, $GAP_SECS, $ARM_SECS) + $CHECK_INTERVAL + $DEMOTE_TIMEOUT = $FDH_B s: the spare needs AG_TAKE_MARGIN_SLOTS >= ceil(5 x B) + 8 = $FDH_SLOTS slots; a demote normally takes far less than DEMOTE_TIMEOUT ($DEMOTE_TIMEOUT s)"
+    log_info "bound B = max($VOTE_STALL_SECS, $ROOT_STALL_SECS, $UNREADABLE_SECS, $GAP_SECS, $ARM_SECS) + $CHECK_INTERVAL + $DEMOTE_TIMEOUT$kill_part = $FDH_B s: the spare needs AG_TAKE_MARGIN_SLOTS >= ceil(5 x B) + 8 = $FDH_SLOTS slots; a demote normally takes far less than DEMOTE_TIMEOUT ($DEMOTE_TIMEOUT s)"
+    [[ "$ON_DEMOTE_FAIL" == page ]] && log_info "ON_DEMOTE_FAIL=page: B holds while set-identity answers within DEMOTE_TIMEOUT; a frozen validator cannot be demoted, but it cannot vote either, and the retried command works once it wakes"
     [[ "$DRY_RUN" == true ]] && log_warn "DRY_RUN=true: the fence only pages what it WOULD do; nothing is demoted"
     return 0
 }
@@ -478,20 +484,20 @@ fdh_summary() {   # <now>: the last values, for the log and the pages
     printf 'identity %s, vote slot %s (rose %s), root %s (rose %s)' "$FDH_ID" "${FDH_V_VAL:-unreadable}" "$va" "${FDH_F_VAL:-unreadable}" "$fa"
 }
 
-fdh_read_back() {   # up to 3 reads, 1 s apart: FDH_RB = unstaked | staked | other | unreadable
+fdh_read_back() {   # <reads>: that many reads at most, 1 s apart: FDH_RB = unstaked | staked | other | unreadable
     local i
     FDH_RB=unreadable
-    for i in 1 2 3; do
+    for (( i = 1; i <= $1; i++ )); do
         fdh_read_identity
         [[ "$FDH_ID" != unreadable ]] && FDH_RB=$FDH_ID
         [[ "$FDH_ID" == unstaked ]] && return 0
-        (( i < 3 )) && sleep 1 8>&-
+        (( i < $1 )) && sleep 1 8>&-
     done
     return 0
 }
 
 fdh_demote() {   # <rung> <now>: the log line first, then the act; pages go in the background
-    local rung="$1" now="$2" outf rc t0 secs line outcome="" summary
+    local rung="$1" now="$2" outf rc t0 secs line reads outcome="" summary
     summary=$(fdh_summary "$now")
     if [[ "$DRY_RUN" == true ]]; then                                                                         # [dry run]
         if fdh_due FDH_DRY_PAGED_AT "$ALERT_THROTTLE" "$now"; then
@@ -510,7 +516,10 @@ fdh_demote() {   # <rung> <now>: the log line first, then the act; pages go in t
         while IFS= read -r line || [[ -n "$line" ]]; do log_info "set-identity: $line"; done < "$outf"
     fi
     log_info "set-identity: exit status $rc after $secs s"
-    fdh_read_back
+    # A command that timed out: the validator is not answering, and three reads of it would cost B some 8 s. One is enough.
+    reads=3
+    [[ $rc -eq 124 || $rc -eq 137 ]] && reads=1                                       # [read-back: once after a timeout]
+    fdh_read_back "$reads"
     if [[ "$FDH_RB" == unstaked ]]; then outcome="the identity reads back unstaked"                            # [read-back]
     elif [[ $rc -eq 0 && "$FDH_RB" == unreadable ]]; then outcome="unconfirmed: the command succeeded, the identity could not be read back"
     elif [[ "$FDH_RB" != staked && "$outf" != /dev/null ]] && grep -qF -e "already running as $FDH_UNSTAKED_PUBKEY" "$outf"; then outcome="it was already unstaked"

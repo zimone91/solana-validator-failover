@@ -96,6 +96,8 @@ spare needs:
 B = 42 s: the spare needs AG_TAKE_MARGIN_SLOTS >= 218
 ```
 
+That is with the defaults and `ON_DEMOTE_FAIL=page`. With `kill` B is 4 s longer: 46 s and 238.
+
 On the spare, in the standby's env file:
 
 - `AG_ARMED_TAKE=true`
@@ -110,6 +112,8 @@ it. Arm one spare only.
 - The spare cannot see the fence. If the fence is not running, or its demote keeps failing with `ON_DEMOTE_FAIL=page`, a
   holder that is alive but cut off still holds the staked key when the spare takes it.
 - A node frozen for longer than the spare waits can vote from the moment it thaws until the fence demotes it.
+- With `ON_DEMOTE_FAIL=page`, B holds only while Firedancer answers the demote in time. A frozen Firedancer cannot be
+  demoted until it wakes; it cannot vote while frozen either. `kill` does not need it to answer.
 - A network cut longer than the thresholds demotes a healthy holder. Moving the stake back is manual.
 - While the node is staked, leave the boot identity's `vote_history-<key>.bin.bak` where Firedancer put it: the demote
   needs it.

@@ -372,6 +372,19 @@ s_out_readback_third() {
     [[ "$(ncalls)" == 1 && "$(npage "FD HOLDER DEMOTED")" == 1 ]] && echo "pass: the read-back answers unstaked on its third try: DEMOTED" \
         || echo "FAIL: calls $(ncalls), DEMOTED $(npage "FD HOLDER DEMOTED")"
 }
+rb_reads() { awk '/^fdbin$/ { n = 0; ran = 1; next } ran && $0 == "curl http://127.0.0.1:8899" { n++ } END { print n + 0 }' "$FK/events"; }   # identity reads after FD_BIN
+s_reads_after() {   # s_reads_after <FD_BIN's exit status> <reads>: the demote does not take; how often is the identity read back?
+    ROOT_STALL_SECS=10; rm -f "$FK/fdbin.effect"; echo "$1" > "$FK/fdbin.rc"
+    drive 10 h_f_flat
+    [[ "$(ncalls)" == 1 && "$(rb_reads)" == "$2" ]] && echo "pass: set-identity ends with status $1: the identity is read back $2 time(s)" \
+        || echo "FAIL: status $1: FD_BIN calls $(ncalls), reads after the command $(rb_reads) (want $2)"
+}
+s_timeout_but_done() {   # the command hangs after it did its work: the one read says unstaked
+    ROOT_STALL_SECS=10; echo 124 > "$FK/fdbin.rc"
+    drive 20 h_f_flat
+    [[ "$(ncalls)" == 1 && "$(npage "FD HOLDER DEMOTED")" == 1 && "$(npage "FD HOLDER DEMOTE FAILED")" == 0 ]] \
+        && echo "pass: a command that timed out, the one read says unstaked: DEMOTED" || echo "FAIL: calls $(ncalls), DEMOTED $(npage "FD HOLDER DEMOTED")"
+}
 # ── (11) ON_DEMOTE_FAIL ───────────────────────────────────────────────────────────────────────────────────────
 s_page_never_kills() {
     ROOT_STALL_SECS=10; rm -f "$FK/fdbin.effect"; echo 124 > "$FK/fdbin.rc"
@@ -566,8 +579,16 @@ s_banner() {
     [[ "$l" == *"max(30, 30, 30, 30, 30) + 2 + 10 = 42 s"* && "$l" == *"= 218 slots"* && "$l" == *"far less than DEMOTE_TIMEOUT"* ]] \
         && grep -q 'ARM_SECS=30 ' "$FK/log" \
         && grep -q 'DRY_RUN=false ON_DEMOTE_FAIL=page' "$FK/log" && grep -q 'staked 1111… unstaked 1111…' "$FK/log" && ! grep -q "$SPK" "$FK/log" && ! grep -q 'fake-token' "$FK/log" \
-        && echo "pass: banner: B = 42 s and margin 218 slots in one line, pubkeys cut to 4, no token" \
+        && grep -q 'ON_DEMOTE_FAIL=page: B holds while set-identity answers within DEMOTE_TIMEOUT; a frozen validator cannot be demoted' "$FK/log" \
+        && echo "pass: banner: B = 42 s and margin 218 slots in one line, what page's B rests on, pubkeys cut to 4, no token" \
         || echo "FAIL: $(echo "$l" | cut -c1-220)"
+}
+s_banner_kill() {
+    ON_DEMOTE_FAIL=kill
+    fdh_banner
+    local l; l=$(grep 'bound B' "$FK/log")
+    [[ "$l" == *"max(30, 30, 30, 30, 30) + 2 + 10 + 2 (one read) + 2 (the kill) = 46 s"* && "$l" == *"= 238 slots"* ]] && ! grep -q 'B holds while set-identity answers' "$FK/log" \
+        && echo "pass: ON_DEMOTE_FAIL=kill: 4 s more for one read and the kill - B = 46 s, margin 238" || echo "FAIL: $(echo "$l" | cut -c1-220)"
 }
 s_banner_arm() {
     ARM_SECS=90
@@ -730,6 +751,13 @@ s_check_unstaked() {
     run_check
     [[ $CK_RC == 0 && "$(head -1 "$FK/out")" == "identity: unstaked" && "$(tail -1 "$FK/out")" == "CHECK OK" ]] && ck_untouched \
         && echo "pass: an unstaked node with everything readable: CHECK OK" || echo "FAIL: $(ck_why)"
+}
+s_check_kill() {   # the same bound as the banner's
+    start_world
+    CK_ENV=ON_DEMOTE_FAIL=kill
+    run_check
+    [[ $CK_RC == 0 && "$(grep -c -x -F -e 'B = 46 s: the spare needs AG_TAKE_MARGIN_SLOTS >= 238' "$FK/out")" == 1 ]] && ck_untouched \
+        && echo "pass: ON_DEMOTE_FAIL=kill: B = 46 s, the spare needs 238" || echo "FAIL: $(ck_why): $(grep '^B = ' "$FK/out" | cut -c1-80)"
 }
 s_check_no_systemctl() {   # a warning the start checks log must go to stderr, never into LOG_FILE
     start_world; no_systemctl
@@ -922,6 +950,11 @@ check "(10e) timeout" "$FDH" s_out_timeout
 check "(10f) read-back staked" "$FDH" s_out_still_staked
 check "(10g) already running, staked" "$FDH" s_out_already_but_staked
 check "(10h) read-back late" "$FDH" s_out_readback_third
+check "(10i) timed out (124)" "$FDH" s_reads_after 124 1
+check "(10i) timed out and killed (137)" "$FDH" s_reads_after 137 1
+check "(10i) control: it failed" "$FDH" s_reads_after 1 3
+check "(10i) control: exit 0, still staked" "$FDH" s_reads_after 0 3
+check "(10j) timed out, but done" "$FDH" s_timeout_but_done
 echo ""; echo "─── (11) ON_DEMOTE_FAIL ───"
 check "(11a) page" "$FDH" s_page_never_kills
 check "(11b) kill, exit 124" "$FDH" s_kill_after_timeout 124
@@ -1006,6 +1039,7 @@ check "(15)" "$FDH" s_sigterm
 echo ""; echo "─── (16) banner, token, heartbeat ───"
 check "(16a)" "$FDH" s_banner
 check "(16a) ARM_SECS in B" "$FDH" s_banner_arm
+check "(16a) kill in B" "$FDH" s_banner_kill
 check "(16b)" "$FDH" s_token
 check "(16c)" "$FDH" s_heartbeat
 echo ""; echo "─── (17) rule R: a restarted validator is not a hung holder ───"
@@ -1036,6 +1070,7 @@ check "(18h) no systemctl" "$FDH" s_check_no_systemctl
 check "(18i) another argument" "$FDH" s_usage --verbose
 check "(18i) one more argument" "$FDH" s_usage --check --check
 check "(18j) control: no argument" "$FDH" s_no_argument
+check "(18k) kill in B" "$FDH" s_check_kill
 echo ""; echo "─── (19) a viewer open on a staked node ───"
 check "(19a) found" "$FDH" s_viewer_paged
 for sub in run run1 configure set-identity; do check "(19b) control: $sub" "$FDH" s_viewer_sub "$sub"; done
@@ -1092,6 +1127,8 @@ mut "the old tenure's timers kept" $'/^fdh_new_tenure() {/,/^}/ {\n/^    fdh_res
 mut "the staked check removed"    $'/# \\[staked check\\]$/ s/\\[\\[ "$FDH_LAST_KNOWN" == staked \\]\\]/true/\n/# \\[rung G\\]$/ s/"$FDH_LAST_KNOWN" == staked && //' s_idle unstaked "unstaked"
 mut "DRY_RUN ignored"             '/# \[dry run\]$/ s/"$DRY_RUN" == true/"$DRY_RUN" == never/'                        s_dry
 mut "the read-back ignored"       '/# \[read-back\]$/ s/"$FDH_RB" == unstaked/$rc -eq 0/'                             s_out_still_staked
+mut "three reads after a timeout"  '/# \[read-back: once after a timeout\]$/d'                                         s_reads_after 124 1
+mut "the kill not in B"           '/# \[bound: kill\] /d'                                                              s_banner_kill
 mut "kill used under page"        '/# \[kill threshold\]$/ s/\[\[ "$ON_DEMOTE_FAIL" == kill \]\]/true/'                s_page_never_kills
 mut "kill after one failure"      '/# \[kill threshold\]$/ s/FDH_OTHER_FAILS >= 2/FDH_OTHER_FAILS >= 1/'              s_kill_not_after_one
 mut "systemctl stop, not kill"    '/# \[the kill\]$/ s/systemctl kill --kill-whom=all -s SIGKILL/systemctl stop/'     s_kill_after_timeout 124
