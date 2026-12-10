@@ -1039,6 +1039,32 @@ s_rs_dry() {
     [[ "$(npage "[DRY RUN] WOULD DEMOTE")" == 1 && "$(ncalls)" == 0 ]] && grep -q 'rung V' "$FK/pages" \
         && echo "pass: DRY_RUN restores the same: WOULD DEMOTE in the first cycle, +71" || echo "FAIL: WOULD DEMOTE pages $(npage "[DRY RUN] WOULD DEMOTE")"
 }
+# A demote can take longer than a cycle allows a saved tenure to age, so it is saved before and after the command, too.
+fence_killed() {   # fence_killed <hook> <command|read-back>: a fence killed in its first demote - while set-identity runs, or in the
+                   # read-back after set-identity timed out 12 s later. Writes the offset it died at to $FK/killed.
+    FENCE_HOOK=$1; KILL_IN=$2; SIM_NOW=$T0; rm -f "$FK/killed"
+    ( fdh_load_env() { :; }
+      fdh_loop() { drive 90 "$FENCE_HOOK"; }
+      timeout() {
+          if [[ "$*" == *" set-identity "* ]]; then
+              if [[ "$KILL_IN" == command ]]; then echo $(( SIM_NOW - T0 )) > "$FK/killed"; exit 0; fi
+              SIM_NOW=$(( SIM_NOW + 12 )); return 124
+          fi
+          shift 3; "$@"
+      }
+      fdh_read_back() { echo $(( SIM_NOW - T0 )) > "$FK/killed"; exit 0; }
+      fdh_main ) > /dev/null 2>&1
+    [[ -f "$FK/killed" ]] || { echo "FAIL: the fence reached no demote"; exit 0; }
+}
+h_freeze20() { h_rise "$1"; if (( $1 == 20 )) && [[ ! -f "$FK/froze" ]]; then : > "$FK/froze"; SIM_NOW=$(( SIM_NOW + 40 )); fi; }   # the host freezes 40 s
+s_rs_killed() {   # s_rs_killed <hook> <command|read-back> <dies at> <seconds later it is back> <rung> <label>
+    start_world; VOTE_STALL_SECS=600; ROOT_STALL_SECS=600
+    fence_killed "$1" "$2"; local at; at=$(cat "$FK/killed")
+    fence $(( at + $4 )) $(( at + $4 )) "$1"
+    [[ "$at" == "$3" && "$(ncalls)" == 1 && "$(npage "FD HOLDER DEMOTED")" == 1 ]] && grep -q "rung $5: pending from before the fence restarted" "$FK/pages" \
+        && echo "pass: $6: back $4 s later, the demote retried in the first cycle" \
+        || echo "FAIL: $6: died at +$at (want +$3), demotes $(ncalls), DEMOTED pages $(npage "FD HOLDER DEMOTED"): $(grep -m1 'saved tenure' "$FK/log" | cut -c22-130)"
+}
 
 # ── run ───────────────────────────────────────────────────────────────────────────────────────────────────────
 echo ""; echo "─── (1) V: our votes stop appearing in reward certificates ───"
@@ -1266,6 +1292,9 @@ check "(21j) the file" "$FDH" s_rs_file_form
 check "(21k) only while staked" "$FDH" s_rs_only_staked
 check "(21l) not writable" "$FDH" s_rs_unwritable
 check "(21m) DRY_RUN" "$FDH" s_rs_dry
+check "(21n) killed while set-identity runs" "$FDH" s_rs_killed h_silent command 50 14 H "FD frozen, the fence killed while set-identity runs"
+check "(21n) killed after it timed out" "$FDH" s_rs_killed h_silent read-back 62 4 H "FD frozen, set-identity times out, the fence killed in the read-back"
+check "(21n) a gap demote" "$FDH" s_rs_killed h_freeze20 command 60 14 G "a demote after a host freeze, the fence killed in it: rung G is not asked again"
 
 # ── (M) mutants: each rule broken on a copy of the daemon, and the scenario that holds it must turn red ───────
 # A mutant counts only when it parses and its scenario answers FAIL: (a mutant that merely crashes the world is "no verdict", a red).
@@ -1355,6 +1384,9 @@ mut "restart: numbers not checked"      '/# \[restore: numbers\]$/d'            
 mut "restart: the file kept"            '/# \[leave: the saved tenure goes\]$/d'                               s_rs_only_staked
 mut "restart: saved when not staked"    '/# \[save: staked only\]$/d'                                          s_rs_only_staked
 mut "restart: a warning every cycle"    '/# \[save: one warning a tenure\]$/d'                                 s_rs_unwritable
+mut "restart: not saved before set-identity" '/# \[save: before the command\]$/d'                              s_rs_killed h_silent command 50 14 H x
+mut "restart: not saved after set-identity"  '/# \[save: after the command\]$/d'                               s_rs_killed h_silent read-back 62 4 H x
+mut "restart: saved without the demote"      '/# \[pending before the command\]$/d'                            s_rs_killed h_freeze20 command 60 14 G x
 if command -v flock > /dev/null 2>&1; then
     mut "the pause keeps the lock" 's/sleep "$CHECK_INTERVAL" 8>&- &/sleep "$CHECK_INTERVAL" \&/'                       s_lock_dies_with_daemon
 else

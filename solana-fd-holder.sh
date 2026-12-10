@@ -26,8 +26,8 @@
 # demote has failed, the fence reads it again, and a different one (0 included) ends the tenure with a page: no demote, no kill.
 #
 # A restart of the fence does not restart the clocks: while staked, its tenure (every timer, a pending demote, FD_UNIT's MainPID)
-# is saved to $STATE_DIR/tenure at the end of each cycle. A fence that starts again takes it up when it was saved at most 15 s ago,
-# in this boot, and FD_UNIT still has that MainPID; otherwise it starts anew and logs why.
+# is saved to $STATE_DIR/tenure at the end of each cycle, and before and after the demote command. A fence that starts again takes
+# it up when it was saved at most 15 s ago, in this boot, and FD_UNIT still has that MainPID; otherwise it starts anew and logs why.
 #
 # Viewers: another process of FD_BIN, such as a `firedancer watch` left open in somebody's ssh session, keeps the memory of a
 # dead validator run allocated, and every automatic restart then fails (ENOMEM) until it is closed. While staked, the fence
@@ -513,12 +513,17 @@ fdh_demote() {   # <rung> <now>: the log line first, then the act; pages go in t
         return 0
     fi
     log_warn "DEMOTE - rung $FDH_RUNG_TEXT: set-identity to the unstaked key, timeout $DEMOTE_TIMEOUT s; $summary"
+    # The command can run longer than a restarted fence lets a saved tenure age, so the demote is saved as pending before it,
+    # and the tenure again as soon as it returns.
+    FDH_PENDING=$rung                                                               # [pending before the command]
+    fdh_save_tenure                                                                 # [save: before the command]
     outf="$STATE_DIR/set-identity.out"
     : 2>/dev/null > "$outf" || outf=/dev/null                       # an unwritable state directory must never stop the demote
     t0=$(mono_now)
     timeout -k 3 "$DEMOTE_TIMEOUT" "$FD_BIN" set-identity "$UNSTAKED_KEYPAIR" --config "$FD_CONFIG" > "$outf" 2>&1 < /dev/null 8>&-   # [the demote]
     rc=$?
     secs=$(( $(mono_now) - t0 ))
+    fdh_save_tenure                                                                 # [save: after the command]
     if [[ "$outf" != /dev/null ]]; then
         while IFS= read -r line || [[ -n "$line" ]]; do log_info "set-identity: $line"; done < "$outf"
     fi
@@ -640,8 +645,9 @@ fdh_viewer_watch() {   # <now>: while staked, once a minute - a page while a vie
 
 # ========================= THE SAVED TENURE ==================================
 # A fence that dies in the middle of a tenure (a crash, a restart of its unit) must not restart the clocks. At the end of every
-# cycle of a node last seen staked, the tenure goes to $STATE_DIR/tenure (on /run, so a reboot drops it); fdh_leave_staked
-# removes it. A new file beside it, then mv, so that it is never half written. A write that fails changes nothing else.
+# cycle of a node last seen staked (and around a demote command), the tenure goes to $STATE_DIR/tenure (on /run, so a reboot
+# drops it); fdh_leave_staked removes it. A new file beside it, then mv, so that it is never half written. A write that fails
+# changes nothing else.
 fdh_save_tenure() {
     local f="$STATE_DIR/tenure" boot=""
     [[ "$FDH_LAST_KNOWN" == staked ]] || return 0                                   # [save: staked only]
