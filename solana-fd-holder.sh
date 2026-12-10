@@ -281,7 +281,7 @@ fdh_banner() {
     local m=$VOTE_STALL_SECS x b tg=empty
     for x in $ROOT_STALL_SECS $UNREADABLE_SECS $GAP_SECS; do (( x > m )) && m=$x; done
     b=$(( m + CHECK_INTERVAL + DEMOTE_TIMEOUT ))
-    [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] && tg=set
+    [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] && tg="set"
     log_info "=== FD holder fence (solana-fd-holder.sh) starting ==="
     log_info "FD_BIN=$FD_BIN FD_CONFIG=$FD_CONFIG FD_UNIT=$FD_UNIT UNSTAKED_KEYPAIR=$UNSTAKED_KEYPAIR"
     log_info "staked ${STAKED_PUBKEY:0:4}… unstaked ${FDH_UNSTAKED_PUBKEY:0:4}… VOTE_PUBKEY=$VOTE_PUBKEY LOCAL_RPC=$LOCAL_RPC METRICS_URL=$METRICS_URL"

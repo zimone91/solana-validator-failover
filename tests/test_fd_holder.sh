@@ -196,6 +196,11 @@ s_lower_is_no_rise() {
     drive 120 h_lower
     [[ "$FIRST" == 70 ]] && echo "pass: a vote gauge that only falls after +40 s is no rise: demote at +70 s" || echo "FAIL: first demote at ${FIRST:-never} (want 70)"
 }
+h_root_falls() { V=$(( 1000 + $1 )); if (( $1 <= 40 )); then F=$(( 5000 + $1 )); else F=$(( 5000 - $1 )); fi; }
+s_root_falls() {
+    drive 120 h_root_falls
+    [[ "$FIRST" == 70 ]] && grep -q 'rung F' "$FK/pages" && echo "pass: a root that only falls after +40 s is no rise: demote at +70 s" || echo "FAIL: first demote at ${FIRST:-never} (want 70, rung F)"
+}
 # ── (3) holds ─────────────────────────────────────────────────────────────────────────────────────────────────
 s_held() {   # s_held <INADM> <RANK> <label>: V's cause present, the hold must keep it quiet and page once per ALERT_THROTTLE
     INADM=$1; RANK=$2
@@ -515,16 +520,18 @@ s_parse() {
     [[ -z "$r" ]] && echo "pass: $n gauge shapes and string comparison of 20-digit values" || echo "FAIL:$r"
 }
 # ── (15) SIGTERM ──────────────────────────────────────────────────────────────────────────────────────────────
-s_sigterm() {
+s_sigterm() {   # sent while the loop is in its pause: bash 5.2 can lose a TERM that arrives inside a $( ) (docs/SAFETY.md, Known bash behaviour)
     ( trap - EXIT
-      sleep() { command sleep 0.05; }
+      sleep() { command sleep 2; }
       fdh_install_traps
       fdh_loop ) > /dev/null 2>&1 &
     local pid=$! i rc
-    for (( i = 0; i < 100; i++ )); do grep -q 'curl' "$FK/events" 2>/dev/null && break; command sleep 0.1; done
-    command sleep 0.2
+    for (( i = 0; i < 100; i++ )); do grep -q 'heartbeat:' "$FK/log" 2>/dev/null && break; command sleep 0.1; done   # the first cycle ended
+    command sleep 0.3
     kill -0 "$pid" 2>/dev/null || { echo "FAIL: the loop was not running"; return; }
     kill -TERM "$pid"
+    for (( i = 0; i < 50; i++ )); do kill -0 "$pid" 2>/dev/null || break; command sleep 0.1; done
+    if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid"; wait "$pid" 2>/dev/null; echo "FAIL: still running 5 s after SIGTERM"; return; fi
     wait "$pid"; rc=$?
     [[ $rc == 0 && "$(grep -c 'SIGTERM' "$FK/log")" == 1 && "$(ncalls)" == 0 ]] && echo "pass: SIGTERM to the running loop: one log line, exit 0, no command" \
         || echo "FAIL: rc $rc, SIGTERM lines $(grep -c 'SIGTERM' "$FK/log"), calls $(ncalls)"
@@ -564,7 +571,8 @@ echo ""; echo "─── (2) arming ───"
 check "(2a) ARM_SECS" "$FDH" s_arm_secs
 check "(2b) ARM_SECS short" "$FDH" s_arm_short
 check "(2c) the first rise arms" "$FDH" s_arm_rise
-check "(2d) a falling gauge" "$FDH" s_lower_is_no_rise
+check "(2d) a falling vote gauge" "$FDH" s_lower_is_no_rise
+check "(2e) a falling root" "$FDH" s_root_falls
 echo ""; echo "─── (3) holds ───"
 check "(3a) inadmissible" "$FDH" s_held 1 7 "replay_is_vote_account_inadmissible = 1"
 check "(3b) not in the stake set" "$FDH" s_held 0 "$ULONG_MAX" "votor_rank = 2^64-1"
@@ -688,6 +696,50 @@ echo ""; echo "─── (16) banner, token, heartbeat ───"
 check "(16a)" "$FDH" s_banner
 check "(16b)" "$FDH" s_token
 check "(16c)" "$FDH" s_heartbeat
+
+# ── (M) mutants: each rule broken on a copy of the daemon, and the scenario that holds it must turn red ───────
+# A mutant counts only when it parses and its scenario answers FAIL: (a mutant that merely crashes the world is "no verdict", a red).
+echo ""; echo "─── (M) MUTANTS: every one must turn its scenario red ───"
+mut() {   # mut <label> <sed expression> <scenario> [args...]
+    local label="$1" expr="$2" m r; shift 2
+    m="$WORK/mut-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-').sh"
+    mutate "$FDH" "$expr" "$m" || return 1          # an expression that changes nothing is its own FAIL
+    if ! "${BASH:-bash}" -n "$m" 2>/dev/null; then bad "(M) $label: the mutant does not parse"; return 1; fi
+    r=$(world "$m" "$@")
+    case "$r" in
+        FAIL:*) ok "(M) $label: killed ($(printf '%s' "${r#FAIL: }" | cut -c1-90))" ;;
+        pass:*) bad "(M) $label: SURVIVED ($1 still passes)" ;;
+        *) bad "(M) $label: no verdict from $1 on the mutant $(head -2 "$WORK/world.err" 2>/dev/null | tr '\n' ' ' | cut -c1-150)" ;;
+    esac
+}
+mut "G: the comparison flipped"   '/# \[rung G\]$/ s/t0 - FDH_CYCLE_END >= GAP_SECS/t0 - FDH_CYCLE_END < GAP_SECS/'   s_gap 30
+mut "G: >= made >"                '/# \[rung G\]$/ s/t0 - FDH_CYCLE_END >= GAP_SECS/t0 - FDH_CYCLE_END > GAP_SECS/'   s_gap 30
+mut "H: the comparison flipped"   '/# \[rung H\]$/ s/>= UNREADABLE_SECS/< UNREADABLE_SECS/'                            s_h h_metrics_die 50 "metrics die"
+mut "H: >= made >"                '/# \[rung H\]$/ s/>= UNREADABLE_SECS/> UNREADABLE_SECS/'                            s_h h_metrics_die 50 "metrics die"
+mut "V: the comparison flipped"   '/# \[rung V\]$/ s/now - FDH_V_RISE >= VOTE_STALL_SECS/now - FDH_V_RISE < VOTE_STALL_SECS/'  s_v_stall
+mut "V: >= made >"                '/# \[rung V\]$/ s/now - FDH_V_RISE >= VOTE_STALL_SECS/now - FDH_V_RISE > VOTE_STALL_SECS/'  s_v_stall
+mut "F: the comparison flipped"   '/# \[rung F\]$/ s/>= ROOT_STALL_SECS/< ROOT_STALL_SECS/'                            s_f_stall
+mut "F: >= made >"                '/# \[rung F\]$/ s/>= ROOT_STALL_SECS/> ROOT_STALL_SECS/'                            s_f_stall
+mut "V's arming removed"          '/# \[rung V\]$/ s/(FDH_V_ROSE == 1 || now - FDH_TENURE_START >= ARM_SECS) && //'    s_arm_secs
+mut "the ARM_SECS arming removed" '/# \[rung V\]$/ s/ || now - FDH_TENURE_START >= ARM_SECS//'                         s_arm_secs
+mut "the inadmissible hold removed" '/# \[hold: inadmissible\]$/d'                                                    s_held 1 7 inadmissible
+mut "the not-ranked hold removed" '/# \[hold: not ranked\]$/d'                                                         s_held 0 "$ULONG_MAX" not-ranked
+mut "no timers at a new tenure"   '/# \[tenure: the timers start now\]$/d'                                             s_new_tenure
+mut "the old tenure's timers kept" $'/^fdh_new_tenure() {/,/^}/ {\n/^    fdh_reset_tenure$/d\ns/FDH_V_RISE=$1; FDH_F_RISE=$1/FDH_V_RISE=${FDH_V_RISE:-$1}; FDH_F_RISE=${FDH_F_RISE:-$1}/\n}\n/^fdh_leave_staked() {/,/^}/ s/^    fdh_reset_tenure$/    :/' s_two_tenures
+mut "the staked check removed"    $'/# \\[staked check\\]$/ s/\\[\\[ "$FDH_LAST_KNOWN" == staked \\]\\]/true/\n/# \\[rung G\\]$/ s/"$FDH_LAST_KNOWN" == staked && //' s_idle unstaked "unstaked"
+mut "DRY_RUN ignored"             '/# \[dry run\]$/ s/"$DRY_RUN" == true/"$DRY_RUN" == never/'                        s_dry
+mut "the read-back ignored"       '/# \[read-back\]$/ s/"$FDH_RB" == unstaked/$rc -eq 0/'                             s_out_still_staked
+mut "kill used under page"        '/# \[kill threshold\]$/ s/\[\[ "$ON_DEMOTE_FAIL" == kill \]\]/true/'                s_page_never_kills
+mut "kill after one failure"      '/# \[kill threshold\]$/ s/FDH_OTHER_FAILS >= 2/FDH_OTHER_FAILS >= 1/'              s_kill_not_after_one
+mut "systemctl stop, not kill"    '/# \[the kill\]$/ s/systemctl kill --kill-whom=all -s SIGKILL/systemctl stop/'     s_kill_after_timeout 124
+mut "the identity_key check removed" '/# \[identity_key check\]$/d'                                                   s_start_refuses UNSTAKED_KEYPAIR 'echo "$SPK" > "$FK/identity.pub"'
+mut "a lower vote gauge = a rise" '/# \[rise: vote\]$/ s/fdh_gt "$FDH_V" "$FDH_V_VAL"/[[ "$FDH_V" != "$FDH_V_VAL" ]]/' s_lower_is_no_rise
+mut "a lower root = a rise"       '/# \[rise: root\]$/ s/fdh_gt "$FDH_F" "$FDH_F_VAL"/[[ "$FDH_F" != "$FDH_F_VAL" ]]/' s_root_falls
+if command -v flock > /dev/null 2>&1; then
+    mut "the pause keeps the lock" 's/sleep "$CHECK_INTERVAL" 8>&- &/sleep "$CHECK_INTERVAL" \&/'                       s_lock_dies_with_daemon
+else
+    echo "  ⏭ SKIP (M) the pause keeps the lock: no flock on this host"
+fi
 
 rm -rf "$WORK"
 results_banner
