@@ -22,9 +22,17 @@
 # (re)started validator boots unstaked. A tenure remembers FD_UNIT's MainPID; when the identity or a gauge cannot be read, or a
 # demote has failed, the fence reads it again, and a different one (0 included) ends the tenure with a page: no demote, no kill.
 #
+# Viewers: another process of FD_BIN, such as a `firedancer watch` left open in somebody's ssh session, keeps the memory of a
+# dead validator run allocated, and every automatic restart then fails (ENOMEM) until it is closed. While staked, the fence
+# looks for one once a minute, with the heartbeat, and pages. It never signals it.
+#
+# solana-fd-holder.sh --check: one read-only pass for the operator, before the unit is enabled and after any FD upgrade. The
+# start checks, then the identity, the four gauges, FD_UNIT's MainPID, the open viewers and the bound; the last line is
+# CHECK OK (exit 0) or CHECK NOT OK: <why> (exit 1). No page, no lock, nothing written to LOG_FILE or STATE_DIR, no demote.
+#
 # Config: a bash env file, default /opt/solana-failover/fd-holder.env (FD_HOLDER_ENV=<path> reads another one); template:
-# fd-holder.env.example. Unit: systemd/solana-fd-holder.service.skel. Tests: tests/test_fd_holder.sh.
-# Needs: bash, curl, jq, awk, timeout, flock, python3 3.11+ (tomllib), and systemctl (without it rule R is off, and
+# fd-holder.env.example. Unit: systemd/solana-fd-holder.service.skel. Docs: docs/FD-HOLDER.md. Tests: tests/test_fd_holder.sh.
+# Needs: bash, curl, jq, awk, timeout, flock, readlink, python3 3.11+ (tomllib), and systemctl (without it rule R is off, and
 # ON_DEMOTE_FAIL=kill is refused).
 
 # bash 5.2 made "&" special in ${var//pat/replacement}; this repository is written against the older behaviour.
@@ -56,6 +64,7 @@ TELEGRAM_BOT_TOKEN=""
 TELEGRAM_CHAT_ID=""
 
 FDH_CGROUP_ROOT=/sys/fs/cgroup              # where the unit's cgroup lives (the tests point it at a fake tree)
+FDH_PROC_ROOT=/proc                          # where the processes are listed (the tests point it at a fake tree)
 FDH_FAIL_PAGE_SECS=60                        # a demote or a kill that keeps failing pages at most this often
 FDH_PUBKEY_RE='^[1-9A-HJ-NP-Za-km-z]{32,44}$'
 
@@ -69,6 +78,7 @@ FDH_CYCLE_END=""                             # the second the previous cycle end
 FDH_RUNG_TEXT=""                             # why the current demote runs
 FDH_RB=unreadable                            # the last read-back after a demote
 FDH_MAIN_PID=""                              # the last reading of FD_UNIT's MainPID, "" = not read
+FDH_VIEWERS=""                               # the last look for viewers: "pid 12 (watch), pid 34 (monitor)", "" = none seen
 FDH_OTHER_PAGED_AT=""; FDH_FAIL_PAGED_AT=""; FDH_KILLFAIL_PAGED_AT=""; FDH_HB_AT=""
 
 fdh_reset_tenure() {   # everything that belongs to one staked tenure
@@ -80,7 +90,7 @@ fdh_reset_tenure() {   # everything that belongs to one staked tenure
     FDH_PENDING=""                           # the rung of a demote that failed: retried every cycle
     FDH_OTHER_FAILS=0                        # failed attempts that did not time out (ON_DEMOTE_FAIL=kill)
     FDH_HOLDER_PID=""                        # rule R: the validator's MainPID when the tenure began ("" = the rule is off)
-    FDH_DRY_PAGED_AT=""; FDH_HELD_PAGED_AT=""
+    FDH_DRY_PAGED_AT=""; FDH_HELD_PAGED_AT=""; FDH_VIEWER_PAGED_AT=""
 }
 fdh_reset_tenure
 
@@ -285,17 +295,23 @@ fdh_startup_checks() {   # every setting; the first that breaks a rule refuses t
     FDH_UNSTAKED_PUBKEY=$u
 }
 
-fdh_banner() {
-    local m=$VOTE_STALL_SECS x b tg=empty
+fdh_bound() {   # sets FDH_B, the bound in seconds, and FDH_SLOTS, the margin the spare needs. The banner and --check use it.
+    local m=$VOTE_STALL_SECS x
     for x in $ROOT_STALL_SECS $UNREADABLE_SECS $GAP_SECS $ARM_SECS; do (( x > m )) && m=$x; done
-    b=$(( m + CHECK_INTERVAL + DEMOTE_TIMEOUT ))
+    FDH_B=$(( m + CHECK_INTERVAL + DEMOTE_TIMEOUT ))
+    FDH_SLOTS=$(( 5 * FDH_B + 8 ))
+}
+
+fdh_banner() {
+    local tg=empty
+    fdh_bound
     [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] && tg="set"
     log_info "=== FD holder fence (solana-fd-holder.sh) starting ==="
     log_info "FD_BIN=$FD_BIN FD_CONFIG=$FD_CONFIG FD_UNIT=$FD_UNIT UNSTAKED_KEYPAIR=$UNSTAKED_KEYPAIR"
     log_info "staked ${STAKED_PUBKEY:0:4}… unstaked ${FDH_UNSTAKED_PUBKEY:0:4}… VOTE_PUBKEY=$VOTE_PUBKEY LOCAL_RPC=$LOCAL_RPC METRICS_URL=$METRICS_URL"
     log_info "CHECK_INTERVAL=$CHECK_INTERVAL VOTE_STALL_SECS=$VOTE_STALL_SECS ROOT_STALL_SECS=$ROOT_STALL_SECS UNREADABLE_SECS=$UNREADABLE_SECS GAP_SECS=$GAP_SECS ARM_SECS=$ARM_SECS DEMOTE_TIMEOUT=$DEMOTE_TIMEOUT"
     log_info "DRY_RUN=$DRY_RUN ON_DEMOTE_FAIL=$ON_DEMOTE_FAIL ALERT_THROTTLE=$ALERT_THROTTLE LOG_FILE=$LOG_FILE STATE_DIR=$STATE_DIR Telegram=$tg"
-    log_info "bound B = max($VOTE_STALL_SECS, $ROOT_STALL_SECS, $UNREADABLE_SECS, $GAP_SECS, $ARM_SECS) + $CHECK_INTERVAL + $DEMOTE_TIMEOUT = $b s: the spare needs AG_TAKE_MARGIN_SLOTS >= ceil(5 x B) + 8 = $(( 5 * b + 8 )) slots; a demote normally takes far less than DEMOTE_TIMEOUT ($DEMOTE_TIMEOUT s)"
+    log_info "bound B = max($VOTE_STALL_SECS, $ROOT_STALL_SECS, $UNREADABLE_SECS, $GAP_SECS, $ARM_SECS) + $CHECK_INTERVAL + $DEMOTE_TIMEOUT = $FDH_B s: the spare needs AG_TAKE_MARGIN_SLOTS >= ceil(5 x B) + 8 = $FDH_SLOTS slots; a demote normally takes far less than DEMOTE_TIMEOUT ($DEMOTE_TIMEOUT s)"
     [[ "$DRY_RUN" == true ]] && log_warn "DRY_RUN=true: the fence only pages what it WOULD do; nothing is demoted"
     return 0
 }
@@ -564,10 +580,53 @@ fdh_kill_unit() {   # <now>
     return 1
 }
 
+# ========================= VIEWERS ===========================================
+# A viewer is another process of FD_BIN: neither the validator (run, and its tiles run1) nor its setup (configure) nor a
+# demote (set-identity). It maps the validator's memory; after a crash that memory comes back only when it is closed, so the
+# restart fails with ENOMEM again and again. An entry of /proc that cannot be read is skipped. Nothing is ever signalled.
+fdh_scan_viewers() {   # <FD_BIN> <proc root>: one line "<pid> <subcommand>" per viewer
+    local real p exe a0 a1
+    real=$(readlink -f -- "$1" 2>/dev/null) || real=$1
+    for p in "$2"/[0-9]*; do
+        exe=$(readlink -- "$p/exe" 2>/dev/null) || continue
+        exe=${exe% (deleted)}                                                       # [viewer: a replaced binary]
+        [[ "$exe" == "$1" || "$exe" == "$real" ]] || continue                        # [viewer: this binary]
+        a0=""; a1=""
+        { IFS= read -r -d '' a0; IFS= read -r -d '' a1; } 2>/dev/null < "$p/cmdline"
+        [[ -n "$a0" ]] || continue
+        case "$a1" in run|run1|configure|set-identity) continue ;; esac             # [viewer: not these]
+        a1=${a1//[^A-Za-z0-9_.-]/?}
+        printf '%s %s\n' "${p##*/}" "${a1:0:32}"
+    done
+}
+
+# Sets FDH_VIEWERS. In a child bash under a time limit: reading another process's command line can block while that process
+# hangs, and the fence's loop must not hang with it. Returns the child's status (not 0: the look did not finish).
+fdh_find_viewers() {
+    local out rc pid sub
+    FDH_VIEWERS=""
+    out=$(exec 8>&-; export -f fdh_scan_viewers; timeout -k 1 3 "$BASH" -c 'fdh_scan_viewers "$@"' _ "$FD_BIN" "$FDH_PROC_ROOT" 2>/dev/null)
+    rc=$?
+    while read -r pid sub; do
+        [[ -n "$pid" ]] && FDH_VIEWERS="$FDH_VIEWERS${FDH_VIEWERS:+, }pid $pid (${sub:-no subcommand})"
+    done <<< "$out"
+    return $rc
+}
+
+fdh_viewer_watch() {   # <now>: while staked, once a minute - a page while a viewer is open, at most one per ALERT_THROTTLE
+    local until_closed="it is closed"
+    fdh_find_viewers || log_warn "the look for open viewers did not finish (exit status $?)"
+    [[ -n "$FDH_VIEWERS" ]] || return 0
+    fdh_due FDH_VIEWER_PAGED_AT "$ALERT_THROTTLE" "$1" || return 0                   # [viewer: throttle]
+    [[ "$FDH_VIEWERS" == *", "* ]] && until_closed="they are closed"
+    fdh_page "FD HOLDER: VIEWER OPEN" "$FDH_VIEWERS: the validator cannot restart after a crash until $until_closed"
+}
+
 # ========================= ONE CYCLE =========================================
-fdh_heartbeat() {   # <now>: one line a minute
+fdh_heartbeat() {   # <now>: one line a minute; while staked, the look for viewers comes with it, after the rungs
     local tenure=- va=- fa=- holds=none
     fdh_due FDH_HB_AT 60 "$1" || return 0
+    [[ "$FDH_LAST_KNOWN" == staked ]] && fdh_viewer_watch "$1"                      # [viewers: staked only]
     if [[ "$FDH_LAST_KNOWN" == staked ]]; then
         tenure="$(( $1 - FDH_TENURE_START )) s"
         va="$(( $1 - FDH_V_RISE )) s ago"
@@ -601,6 +660,46 @@ fdh_cycle() {
     FDH_CYCLE_END=$(mono_now)
 }
 
+# ========================= --check ===========================================
+# One read-only pass, then exit: the daemon's env file and start checks, one read of the identity and of the metrics, MainPID,
+# the viewers and the bound. It never takes the lock, writes to LOG_FILE or STATE_DIR, pages or demotes, whatever DRY_RUN says.
+fdh_check() {
+    local looked=yes viewers wrong=""
+    log() { printf '%s: %s\n' "$1" "${*:2}" >&2; }                                   # [check: nothing into LOG_FILE]
+    fdh_refuse() { printf 'NOT OK: %s\n' "$1"; exit 1; }                              # [check: no page]
+    fdh_load_env
+    fdh_startup_checks
+    fdh_read_identity
+    fdh_read_metrics
+    fdh_read_main_pid
+    fdh_find_viewers || looked=no
+    if [[ -n "$FDH_VIEWERS" ]]; then viewers=$FDH_VIEWERS
+    elif [[ $looked == yes ]]; then viewers=none
+    else viewers=unknown
+    fi
+    printf 'identity: %s\n' "$FDH_ID"
+    printf 'replay_last_rewarded_vote_slot: %s\n' "${FDH_V:-unreadable}"
+    printf 'replay_root_slot: %s\n' "${FDH_F:-unreadable}"
+    printf 'replay_is_vote_account_inadmissible: %s\n' "${FDH_INADM:-unreadable}"
+    printf 'votor_rank: %s\n' "${FDH_RANK:-unreadable}"
+    printf 'MainPID of %s: %s\n' "$FD_UNIT" "${FDH_MAIN_PID:-unreadable}"
+    printf 'viewers: %s\n' "$viewers"
+    fdh_bound
+    printf 'B = %s s: the spare needs AG_TAKE_MARGIN_SLOTS >= %s\n' "$FDH_B" "$FDH_SLOTS"
+    if [[ "$FDH_ID" == unreadable ]]; then wrong="the identity cannot be read (getIdentity on $LOCAL_RPC)"   # [check: identity]
+    elif [[ -z "$FDH_V" ]]; then wrong="the vote gauge replay_last_rewarded_vote_slot cannot be read ($METRICS_URL)"   # [check: vote gauge]
+    elif [[ -z "$FDH_F" ]]; then wrong="the root gauge replay_root_slot cannot be read ($METRICS_URL)"        # [check: root gauge]
+    elif [[ -n "$FDH_VIEWERS" ]]; then wrong="a viewer is open: $FDH_VIEWERS"                                 # [check: viewers]
+    elif [[ $looked == no ]]; then wrong="the look for viewers did not finish"
+    fi
+    if [[ -n "$wrong" ]]; then
+        printf 'CHECK NOT OK: %s\n' "$wrong"
+        exit 1
+    fi
+    printf 'CHECK OK\n'
+    exit 0
+}
+
 # ========================= SIGNALS AND THE LOOP ==============================
 fdh_stop() { log_info "SIG$1: stopping; the fence changes nothing on its way out"; exit 0; }
 fdh_install_traps() { trap 'fdh_stop TERM' TERM; trap 'fdh_stop INT' INT; }
@@ -613,7 +712,13 @@ fdh_loop() {
     done
 }
 
-fdh_main() {
+fdh_main() {   # no argument: the daemon; --check: one read-only look, then exit
+    case "$#:${1:-}" in
+        0:) ;;
+        1:--check) fdh_check ;;   # exits 0 or 1
+        *) printf 'usage: %s [--check]\n' "${0##*/}" >&2
+           exit 2 ;;
+    esac
     fdh_install_traps
     fdh_load_env
     fdh_single_instance           # exits 3 when another copy runs

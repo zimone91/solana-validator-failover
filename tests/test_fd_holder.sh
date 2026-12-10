@@ -23,6 +23,9 @@
 #   (15) SIGTERM: exit 0, no command
 #   (16) the banner's bound and margin; the Telegram token never in an argument or a log; the heartbeat
 #   (17) rule R: a validator whose MainPID changed (0 included) restarted - no demote, no kill; the same or an unreadable one - the rungs act
+#   (18) --check: one read-only look - its lines, CHECK OK or CHECK NOT OK, the exit status; nothing run, written or paged
+#   (19) a viewer (another process of FD_BIN) on a staked node: a page per ALERT_THROTTLE, never a signal
+#   (20) the helpers: systemd/fd-viewers-off on a fake process list closes viewers only while no FD runs; both parse
 #
 # harness: tests/lib/harness.sh - ok/bad + banners, paths, load_seam, mutate().
 set +e
@@ -61,7 +64,7 @@ check() {   # check <label> <daemon> <scenario> [args...]
     esac
 }
 sim_setup() {
-    mkdir -p "$FK/state" "$FK/cg/system.slice/firebam.service"
+    mkdir -p "$FK/state" "$FK/proc" "$FK/cg/system.slice/firebam.service"
     printf '4242\n4243\n' > "$FK/cg/system.slice/firebam.service/cgroup.procs"
     cat > "$FK/fdbin" <<'EOS'
 #!/bin/bash
@@ -82,7 +85,7 @@ EOS
     STAKED_PUBKEY=$SPK; FDH_UNSTAKED_PUBKEY=$UPK; VOTE_PUBKEY=fake-vote-account
     LOCAL_RPC=http://127.0.0.1:8899; METRICS_URL=http://127.0.0.1:7999/metrics
     DRY_RUN=false; ON_DEMOTE_FAIL=page
-    LOG_FILE="$FK/log"; STATE_DIR="$FK/state"; FDH_CGROUP_ROOT="$FK/cg"
+    LOG_FILE="$FK/log"; STATE_DIR="$FK/state"; FDH_CGROUP_ROOT="$FK/cg"; FDH_PROC_ROOT="$FK/proc"
     TELEGRAM_BOT_TOKEN=fake-token; TELEGRAM_CHAT_ID=100
     T0=100000; SIM_NOW=$T0; FIRST=""
     V=1000; F=2000; INADM=0; RANK=7
@@ -137,6 +140,10 @@ sim_systemctl() {
             echo down > "$FK/identity" ;;
     esac
     return 0
+}
+mkproc() {   # mkproc <pid> <what /proc/<pid>/exe points at> <argv...>: one process of the fake list; the PIDs are above Linux's pid_max
+    local d="$FK/proc/$1" exe="$2"; shift 2
+    mkdir -p "$d" && ln -s "$exe" "$d/exe" && printf '%s\0' "$@" > "$d/cmdline"
 }
 write_metrics() {   # from V F INADM RANK ("" leaves the line out)
     {
@@ -312,7 +319,7 @@ s_id_gone_quiet() { drive 200 h_id_gone_quiet; [[ "$(ncalls)" == 0 ]] && echo "p
 s_out_ok() {
     ROOT_STALL_SECS=10; drive 60 h_f_flat
     local want="CALL [set-identity] [$UNSTAKED_KEYPAIR] [--config] [$FD_CONFIG]" t
-    t=$(grep -F -e " $FD_BIN " "$FK/timeout.args")
+    t=$(grep -F -e " $FD_BIN set-identity " "$FK/timeout.args")
     [[ "$FIRST" == 10 && "$(ncalls)" == 1 && "$(cat "$FK/fdbin.calls")" == "$want" && "$t" == "-k 3 10 $FD_BIN set-identity "* && "$(npage "FD HOLDER DEMOTED")" == 1 ]] \
         && echo "pass: success: exact argv under 'timeout -k 3 10', one DEMOTED page, no second attempt" \
         || echo "FAIL: first ${FIRST:-never}, calls $(ncalls) [$(head -1 "$FK/fdbin.calls" 2>/dev/null)], timeout [$t]"
@@ -674,6 +681,197 @@ s_r_start_no_systemctl() {
         || echo "FAIL: rc $rc, ERROR lines $(nerr)"
 }
 
+# ── (18) --check: one read-only look ──────────────────────────────────────────────────────────────────────────
+# The env file names a log and a state directory of its own: after the look neither exists, FD_BIN was not run, nobody was paged.
+run_check() {   # run_check [argument...] (none: --check): fdh_main in a subshell; stdout, stderr and CK_RC kept
+    printf 'LOG_FILE=%q\nSTATE_DIR=%q\n%s\n' "$FK/check.log" "$FK/check.state" "${CK_ENV:-}" > "$FK/check.env"
+    [[ $# -gt 0 ]] || set -- --check
+    ( FD_HOLDER_ENV="$FK/check.env"; fdh_loop() { exit 99; }; fdh_main "$@" ) > "$FK/out" 2> "$FK/err"   # 99: it ran the daemon
+    CK_RC=$?
+}
+ck_untouched() { [[ "$(ncalls)" == 0 && "$(nsysact)" == 0 && ! -e "$FK/check.log" && ! -e "$FK/check.state" && ! -s "$FK/log" && ! -s "$FK/pages" && ! -e "$FK/tg.argv" ]]; }
+ck_why() {
+    printf 'exit %s, last line [%s], FD_BIN calls %s, LOG_FILE %s, STATE_DIR %s, pages %s' "$CK_RC" "$(tail -1 "$FK/out" | cut -c1-120)" "$(ncalls)" \
+        "$([[ -e "$FK/check.log" || -s "$FK/log" ]] && echo written || echo untouched)" "$([[ -e "$FK/check.state" ]] && echo made || echo untouched)" "$(grep -c . "$FK/pages")"
+}
+s_check_ok() {
+    start_world
+    run_check
+    local want='identity: staked
+replay_last_rewarded_vote_slot: 1000
+replay_root_slot: 2000
+replay_is_vote_account_inadmissible: 0
+votor_rank: 7
+MainPID of firebam.service: 1000
+viewers: none
+B = 42 s: the spare needs AG_TAKE_MARGIN_SLOTS >= 218
+CHECK OK'
+    [[ $CK_RC == 0 && "$(cat "$FK/out")" == "$want" ]] && ck_untouched && echo "pass: all readable, no viewer: the nine lines, CHECK OK, exit 0; nothing run, written or paged" \
+        || echo "FAIL: $(ck_why): $(tr '\n' '|' < "$FK/out" | cut -c1-240)"
+}
+s_check_not_ok() {   # s_check_not_ok <setup> <a line that must be there> <how the last line goes on after "CHECK NOT OK: ">
+    start_world
+    eval "$1"; write_metrics
+    run_check
+    [[ $CK_RC == 1 && "$(grep -c -x -F -e "$2" "$FK/out")" == 1 && "$(tail -1 "$FK/out")" == "CHECK NOT OK: $3"* ]] && ck_untouched \
+        && echo "pass: '$2', then 'CHECK NOT OK: $3...', exit 1; nothing run, written or paged" \
+        || echo "FAIL: $(ck_why): want '$2' and 'CHECK NOT OK: $3...'"
+}
+s_check_bad_setting() {
+    start_world
+    CK_ENV=CHECK_INTERVAL=9
+    run_check
+    [[ $CK_RC == 1 && "$(cat "$FK/out")" == "NOT OK: CHECK_INTERVAL must be at most 5 (got 9)" ]] && ck_untouched \
+        && echo "pass: a bad setting: the one line 'NOT OK: CHECK_INTERVAL ...', exit 1; no page, nothing written" \
+        || echo "FAIL: $(ck_why): $(tr '\n' '|' < "$FK/out" | cut -c1-160)"
+}
+s_check_unstaked() {
+    start_world; echo unstaked > "$FK/identity"
+    run_check
+    [[ $CK_RC == 0 && "$(head -1 "$FK/out")" == "identity: unstaked" && "$(tail -1 "$FK/out")" == "CHECK OK" ]] && ck_untouched \
+        && echo "pass: an unstaked node with everything readable: CHECK OK" || echo "FAIL: $(ck_why)"
+}
+s_check_no_systemctl() {   # a warning the start checks log must go to stderr, never into LOG_FILE
+    start_world; no_systemctl
+    run_check
+    [[ $CK_RC == 0 && "$(grep -c -x -F -e 'MainPID of firebam.service: unreadable' "$FK/out")" == 1 ]] && grep -q 'WARN: systemctl not found' "$FK/err" && ck_untouched \
+        && echo "pass: no systemctl: MainPID unreadable, CHECK OK; the warning on stderr, nothing in LOG_FILE" || echo "FAIL: $(ck_why)"
+}
+s_usage() {   # s_usage <argument...>
+    start_world
+    run_check "$@"
+    [[ $CK_RC == 2 && ! -s "$FK/out" && "$(grep -c . "$FK/err")" == 1 ]] && grep -q '^usage: .* \[--check\]$' "$FK/err" && ck_untouched \
+        && echo "pass: '$*': one usage line on stderr, exit 2, nothing else" || echo "FAIL: '$*': $(ck_why), stderr [$(head -2 "$FK/err" | tr '\n' ' ' | cut -c1-120)]"
+}
+s_no_argument() {   # no argument is the daemon, as before: the lock, the start checks, the banner, the loop
+    start_world
+    printf 'LOG_FILE=%q\nSTATE_DIR=%q\n' "$FK/check.log" "$FK/check.state" > "$FK/check.env"
+    ( FD_HOLDER_ENV="$FK/check.env"; fdh_loop() { echo looped > "$FK/looped"; exit 0; }; fdh_main ) > /dev/null 2>&1
+    [[ -f "$FK/looped" ]] && grep -q 'FD holder fence (solana-fd-holder.sh) starting' "$FK/check.log" \
+        && echo "pass: no argument: the daemon - its banner in LOG_FILE, then the loop" || echo "FAIL: the loop was $([[ -f "$FK/looped" ]] && echo reached || echo not reached)"
+}
+# ── (19) viewers ──────────────────────────────────────────────────────────────────────────────────────────────
+nviewer() { npage "FD HOLDER: VIEWER OPEN"; }
+nscan() { local n; n=$(grep -c -e ' -c fdh_scan_viewers ' "$FK/timeout.args" 2>/dev/null); printf '%s' "${n:-0}"; }
+s_viewer_paged() {   # a `watch` open the whole time: a page at once, then one per ALERT_THROTTLE; never signalled
+    mkproc 4200001 "$FD_BIN" "$FD_BIN" watch --config "$FD_CONFIG"
+    ALERT_THROTTLE=120
+    kill() { printf '%s\n' "$*" >> "$FK/signals"; }
+    drive 300 h_rise
+    [[ "$(nviewer)" == 3 && "$(ncalls)" == 0 && ! -e "$FK/signals" ]] && grep -q 'pid 4200001 (watch): the validator cannot restart after a crash until it is closed' "$FK/pages" \
+        && echo "pass: a viewer open for 300 s, ALERT_THROTTLE 120: 3 pages naming its pid and subcommand; never signalled" \
+        || echo "FAIL: viewer pages $(nviewer) (want 3), signals [$(cat "$FK/signals" 2>/dev/null | tr '\n' ' ')]"
+}
+s_viewer_sub() {   # s_viewer_sub <subcommand>: the validator, its tiles, its setup and a demote are not viewers
+    mkproc 4200002 "$FD_BIN" "$FD_BIN" "$1" --config "$FD_CONFIG"
+    drive 130 h_rise
+    [[ "$(grep -c . "$FK/pages")" == 0 ]] && echo "pass: FD_BIN running '$1' is not a viewer: no page" || echo "FAIL: FD_BIN running '$1': viewer pages $(nviewer)"
+}
+s_viewer_other_binary() {
+    : > "$FK/otherbin"; mkproc 4200003 "$FK/otherbin" "$FK/otherbin" watch
+    drive 130 h_rise
+    [[ "$(grep -c . "$FK/pages")" == 0 ]] && echo "pass: another binary running 'watch': no page" || echo "FAIL: another binary: viewer pages $(nviewer)"
+}
+s_viewer_idle() {   # s_viewer_idle <identity>: looked for only while staked
+    mkproc 4200001 "$FD_BIN" "$FD_BIN" watch
+    echo "$1" > "$FK/identity"
+    drive 130 h_rise
+    [[ "$(nviewer)" == 0 && "$(nscan)" == 0 ]] && echo "pass: identity $1: a viewer is not even looked for" || echo "FAIL: identity $1: looked $(nscan) times, viewer pages $(nviewer)"
+}
+s_viewer_once_a_minute() {
+    drive 150 h_rise
+    [[ "$(nscan)" == 3 ]] && grep -q -e '^-k 1 3 .* -c fdh_scan_viewers ' "$FK/timeout.args" \
+        && echo "pass: looked for once a minute, with the heartbeat (3 times in 150 s), in a child under 'timeout -k 1 3'" || echo "FAIL: looked $(nscan) times (want 3) $(head -1 "$FK/timeout.args" | cut -c1-80)"
+}
+s_viewer_deleted() {   # the binary was replaced (an upgrade) under an open viewer: /proc names it "<path> (deleted)"
+    mkproc 4200004 "$FD_BIN (deleted)" "$FD_BIN" watch
+    drive 10 h_rise
+    [[ "$(nviewer)" == 1 ]] && echo "pass: a viewer of a replaced binary, '... (deleted)', is still a viewer" || echo "FAIL: viewer pages $(nviewer)"
+}
+s_viewer_symlink() {   # FD_BIN is a symlink: /proc names the file behind it
+    ln -s "$FD_BIN" "$FK/current"
+    local real; real=$(readlink -f -- "$FK/current")
+    FD_BIN="$FK/current"
+    mkproc 4200005 "$real" firedancer watch
+    drive 10 h_rise
+    [[ "$(nviewer)" == 1 ]] && echo "pass: FD_BIN a symlink, the process shows the file behind it: a viewer" || echo "FAIL: viewer pages $(nviewer)"
+}
+s_viewer_two() {
+    mkproc 4200001 "$FD_BIN" firedancer watch
+    mkproc 4200006 "$FD_BIN" firedancer monitor
+    drive 10 h_rise
+    [[ "$(nviewer)" == 1 ]] && grep -q 'pid 4200001 (watch), pid 4200006 (monitor): the validator cannot restart after a crash until they are closed' "$FK/pages" \
+        && echo "pass: two viewers: one page naming both" || echo "FAIL: viewer pages $(nviewer): $(grep -m1 'pid 42' "$FK/pages" | cut -c1-160)"
+}
+s_viewer_unreadable() {   # entries of /proc that cannot be read: skipped without a word
+    mkdir -p "$FK/proc/4200007"                                          # no exe: a kernel thread, or a process that has just gone
+    mkdir -p "$FK/proc/4200008" && ln -s "$FD_BIN" "$FK/proc/4200008/exe"   # no command line to read
+    drive 130 h_rise
+    [[ "$(grep -c . "$FK/pages")" == 0 && "$(grep -c -e '\[WARN\]' -e '\[ERROR\]' "$FK/log")" == 0 ]] && echo "pass: entries without exe or cmdline: skipped, nothing logged, no page" \
+        || echo "FAIL: pages $(grep -c . "$FK/pages"), log [$(grep -m1 -e '\[WARN\]' -e '\[ERROR\]' "$FK/log" | cut -c1-120)]"
+}
+h_viewer_tenure() { h_rise "$1"; if (( $1 >= 30 && $1 < 62 )); then echo unstaked > "$FK/identity"; else echo staked > "$FK/identity"; fi; }
+s_viewer_next_tenure() {
+    mkproc 4200001 "$FD_BIN" firedancer watch
+    drive 130 h_viewer_tenure
+    [[ "$(nviewer)" == 2 ]] && echo "pass: unstaked at +30, staked again at +62: a second page at +120, ALERT_THROTTLE (600) starts over with the tenure" \
+        || echo "FAIL: viewer pages $(nviewer) (want 2)"
+}
+# ── (20) systemd/fd-viewers-off: closes the viewers before FD starts ──────────────────────────────────────────
+VOFF="$HARNESS_DIR/systemd/fd-viewers-off"
+voffproc() {   # voffproc <pid> <subcommand> [maps]: a firedancer process; "maps": it maps FD's memory under /mnt/.fd
+    mkproc "$1" /opt/firebam/bin/firedancer /opt/firebam/bin/firedancer "$2" --config /x
+    if [[ "${3:-}" == maps ]]; then printf '7f00-7f01 r--s 00000000 00:2a 11 /mnt/.fd/.gigantic/fd1_shmem\n' > "$FK/proc/$1/maps"
+    else printf '7f00-7f01 r-xp 00000000 08:01 22 /usr/lib/libc.so.6\n' > "$FK/proc/$1/maps"; fi
+}
+run_voff() {   # run_voff <helper>: on the fake list; kill and sleep are functions - a signalled process leaves, a "stubborn" one only on KILL
+    (
+        kill() {
+            printf '%s\n' "$*" >> "$FK/signals"
+            local p; for p in "${@:2}"; do [[ "$1" == -INT && -e "$FK/proc/$p/stubborn" ]] || rm -rf "$FK/proc/$p"; done
+        }
+        sleep() { :; }
+        FDH_PROC_ROOT="$FK/proc"
+        # shellcheck disable=SC1090
+        . "$1"
+    ) > "$FK/voff.out" 2>&1
+    VOFF_RC=$?
+}
+signals() { [[ -f "$FK/signals" ]] && tr '\n' ' ' < "$FK/signals"; }
+voff_why() { printf 'exit %s, signals [%s], said [%s]' "$VOFF_RC" "$(signals)" "$(tr '\n' ' ' < "$FK/voff.out" | cut -c1-140)"; }
+s_voff_viewer() {
+    voffproc 4200001 watch maps
+    run_voff "$1"
+    [[ $VOFF_RC == 0 && "$(signals)" == "-INT 4200001 " ]] && grep -q 'closing 4200001 (watch)' "$FK/voff.out" && grep -q 'fd-viewers-off: closed' "$FK/voff.out" \
+        && echo "pass: no FD runs, a viewer maps its memory: INT, closed, exit 0" || echo "FAIL: $(voff_why)"
+}
+s_voff_stubborn() {
+    voffproc 4200001 watch maps; : > "$FK/proc/4200001/stubborn"
+    run_voff "$1"
+    [[ $VOFF_RC == 0 && "$(signals)" == "-INT 4200001 -KILL 4200001 " ]] && echo "pass: a viewer that ignores INT gets KILL" || echo "FAIL: $(voff_why)"
+}
+s_voff_fd_runs() {   # s_voff_fd_runs <helper> <run|run1>
+    voffproc 4200001 watch maps; voffproc 4200002 "$2" maps
+    run_voff "$1"
+    [[ $VOFF_RC == 0 && -z "$(signals)" ]] && grep -q 'FD runs (pid 4200002)' "$FK/voff.out" && echo "pass: FD runs ('$2'): nothing is signalled, the viewer neither" || echo "FAIL: $(voff_why)"
+}
+s_voff_configure() {
+    voffproc 4200001 configure maps
+    run_voff "$1"
+    [[ $VOFF_RC == 0 && -z "$(signals)" ]] && echo "pass: a 'configure' process that maps FD's memory: not touched" || echo "FAIL: $(voff_why)"
+}
+s_voff_unmapped() {
+    voffproc 4200001 watch
+    run_voff "$1"
+    [[ $VOFF_RC == 0 && -z "$(signals)" ]] && grep -q 'nothing maps' "$FK/voff.out" && echo "pass: a viewer that maps nothing of FD: not touched" || echo "FAIL: $(voff_why)"
+}
+s_voff_other_binary() {
+    mkproc 4200001 /usr/bin/other /usr/bin/other watch
+    printf '7f00-7f01 r--s 00000000 00:2a 11 /mnt/.fd/.gigantic/fd1_shmem\n' > "$FK/proc/4200001/maps"
+    run_voff "$1"
+    [[ $VOFF_RC == 0 && -z "$(signals)" ]] && echo "pass: another binary that maps the same files: not touched" || echo "FAIL: $(voff_why)"
+}
+
 # ── run ───────────────────────────────────────────────────────────────────────────────────────────────────────
 echo ""; echo "─── (1) V: our votes stop appearing in reward certificates ───"
 check "(1) V" "$FDH" s_v_stall
@@ -826,6 +1024,41 @@ check "(17g) control" "$FDH" s_r_pending_gap 1000
 check "(17h) asks only when blind" "$FDH" s_r_asks_when_blind
 check "(17i) no systemctl" "$FDH" s_r_no_systemctl
 check "(17i) start without systemctl" "$FDH" s_r_start_no_systemctl
+echo ""; echo "─── (18) --check: one read-only look ───"
+check "(18a) all good" "$FDH" s_check_ok
+check "(18b) no vote gauge" "$FDH" s_check_not_ok 'V=""' "replay_last_rewarded_vote_slot: unreadable" "the vote gauge"
+check "(18c) no root gauge" "$FDH" s_check_not_ok 'F=""' "replay_root_slot: unreadable" "the root gauge"
+check "(18d) no identity" "$FDH" s_check_not_ok 'echo down > "$FK/identity"' "identity: unreadable" "the identity"
+check "(18e) a bad setting" "$FDH" s_check_bad_setting
+check "(18f) a viewer open" "$FDH" s_check_not_ok 'mkproc 4200001 "$FD_BIN" "$FD_BIN" watch' "viewers: pid 4200001 (watch)" "a viewer is open: pid 4200001 (watch)"
+check "(18g) control: unstaked" "$FDH" s_check_unstaked
+check "(18h) no systemctl" "$FDH" s_check_no_systemctl
+check "(18i) another argument" "$FDH" s_usage --verbose
+check "(18i) one more argument" "$FDH" s_usage --check --check
+check "(18j) control: no argument" "$FDH" s_no_argument
+echo ""; echo "─── (19) a viewer open on a staked node ───"
+check "(19a) found" "$FDH" s_viewer_paged
+for sub in run run1 configure set-identity; do check "(19b) control: $sub" "$FDH" s_viewer_sub "$sub"; done
+check "(19c) control: another binary" "$FDH" s_viewer_other_binary
+check "(19d) control: unstaked" "$FDH" s_viewer_idle unstaked
+check "(19d) control: never read" "$FDH" s_viewer_idle down
+check "(19e) once a minute" "$FDH" s_viewer_once_a_minute
+check "(19f) a replaced binary" "$FDH" s_viewer_deleted
+check "(19g) FD_BIN a symlink" "$FDH" s_viewer_symlink
+check "(19h) two viewers" "$FDH" s_viewer_two
+check "(19i) unreadable entries" "$FDH" s_viewer_unreadable
+check "(19j) the next tenure" "$FDH" s_viewer_next_tenure
+echo ""; echo "─── (20) systemd/fd-viewers-off and fd-vh-boot ───"
+for h in fd-viewers-off fd-vh-boot; do
+    if "${BASH:-bash}" -n "$HARNESS_DIR/systemd/$h" 2>/dev/null; then ok "(20) systemd/$h parses on this bash"; else bad "(20) systemd/$h does not parse on this bash"; fi
+done
+check "(20a) a viewer, no FD" "$FDH" s_voff_viewer "$VOFF"
+check "(20b) a stubborn viewer" "$FDH" s_voff_stubborn "$VOFF"
+check "(20c) control: FD runs" "$FDH" s_voff_fd_runs "$VOFF" run
+check "(20c) control: a tile runs" "$FDH" s_voff_fd_runs "$VOFF" run1
+check "(20d) control: configure" "$FDH" s_voff_configure "$VOFF"
+check "(20e) control: maps nothing" "$FDH" s_voff_unmapped "$VOFF"
+check "(20f) control: another binary" "$FDH" s_voff_other_binary "$VOFF"
 
 # ── (M) mutants: each rule broken on a copy of the daemon, and the scenario that holds it must turn red ───────
 # A mutant counts only when it parses and its scenario answers FAIL: (a mutant that merely crashes the world is "no verdict", a red).
@@ -870,11 +1103,46 @@ mut "R: the comparison flipped"   '/# \[rule R: compare\]$/ s/"$is" != "$was"/"$
 mut "R: no answer = a restart"    '/# \[rule R: unread\]$/d'                                                           s_r_hung h_pid_fails "systemctl fails"
 mut "R: 0 at the start is a PID"  's/\[\[ "$FDH_MAIN_PID" != 0 \]\] && FDH_HOLDER_PID/FDH_HOLDER_PID/'                s_r_off 0
 mut "R: not asked before G"       '/^    \[\[ -n "$FDH_PENDING" \]\] && fdh_rule_r /d'                                 s_r_pending_gap 2000
+# --check
+mut "check: logs into LOG_FILE"   '/# \[check: nothing into LOG_FILE\]$/d'                                              s_check_no_systemctl
+mut "check: a refusal pages"      '/# \[check: no page\]$/d'                                                            s_check_bad_setting
+mut "check: takes the lock"       '/^fdh_check() {/,/^}/ s/^    fdh_startup_checks$/    fdh_single_instance; fdh_startup_checks/'  s_check_ok
+mut "check: no identity is OK"    '/# \[check: identity\]$/ s/"$FDH_ID" == unreadable/"$FDH_ID" == never/'             s_check_not_ok 'echo down > "$FK/identity"' "identity: unreadable" "the identity"
+mut "check: no vote gauge is OK"  '/# \[check: vote gauge\]$/ s/-z "$FDH_V"/-n ""/'                                     s_check_not_ok 'V=""' "replay_last_rewarded_vote_slot: unreadable" "the vote gauge"
+mut "check: no root gauge is OK"  '/# \[check: root gauge\]$/ s/-z "$FDH_F"/-n ""/'                                     s_check_not_ok 'F=""' "replay_root_slot: unreadable" "the root gauge"
+mut "check: a viewer is OK"       '/# \[check: viewers\]$/ s/-n "$FDH_VIEWERS"/-n ""/'                                  s_check_not_ok 'mkproc 4200001 "$FD_BIN" "$FD_BIN" watch' "viewers: pid 4200001 (watch)" "a viewer is open: pid 4200001 (watch)"
+# viewers
+mut "viewer: any binary"          '/# \[viewer: this binary\]$/d'                                                       s_viewer_other_binary
+mut "viewer: a replaced binary missed" '/# \[viewer: a replaced binary\]$/d'                                            s_viewer_deleted
+mut "viewer: run counts"          '/# \[viewer: not these\]$/ s/run|run1|/run1|/'                                       s_viewer_sub run
+mut "viewer: run1 counts"         '/# \[viewer: not these\]$/ s/|run1|/|/'                                              s_viewer_sub run1
+mut "viewer: configure counts"    '/# \[viewer: not these\]$/ s/|configure|/|/'                                         s_viewer_sub configure
+mut "viewer: set-identity counts" '/# \[viewer: not these\]$/ s/|set-identity)/)/'                                      s_viewer_sub set-identity
+mut "viewer: looked for unstaked" '/# \[viewers: staked only\]$/ s/\[\[ "$FDH_LAST_KNOWN" == staked \]\] && //'         s_viewer_idle unstaked
+mut "viewer: a page every minute" '/# \[viewer: throttle\]$/d'                                                          s_viewer_paged
+mut "viewer: throttle outlives the tenure" 's/; FDH_VIEWER_PAGED_AT=""$//'                                              s_viewer_next_tenure
+mut "viewer: no time limit"       's/timeout -k 1 3 "$BASH" -c/"$BASH" -c/'                                             s_viewer_once_a_minute
 if command -v flock > /dev/null 2>&1; then
     mut "the pause keeps the lock" 's/sleep "$CHECK_INTERVAL" 8>&- &/sleep "$CHECK_INTERVAL" \&/'                       s_lock_dies_with_daemon
 else
     echo "  ⏭ SKIP (M) the pause keeps the lock: no flock on this host"
 fi
+hmut() {   # hmut <label> <sed expression> <scenario> [args...]: a mutant of systemd/fd-viewers-off, the scenario run against it
+    local label="$1" expr="$2" s="$3" m r; shift 3
+    m="$WORK/hmut-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
+    mutate "$VOFF" "$expr" "$m" || return 1
+    if ! "${BASH:-bash}" -n "$m" 2>/dev/null; then bad "(M) $label: the mutant does not parse"; return 1; fi
+    r=$(world "$FDH" "$s" "$m" "$@")
+    case "$r" in
+        FAIL:*) ok "(M) $label: killed ($(printf '%s' "${r#FAIL: }" | cut -c1-90))" ;;
+        pass:*) bad "(M) $label: SURVIVED ($s still passes)" ;;
+        *) bad "(M) $label: no verdict from $s on the mutant $(head -2 "$WORK/world.err" 2>/dev/null | tr '\n' ' ' | cut -c1-150)" ;;
+    esac
+}
+hmut "helper: acts while FD runs"      '/FD runs (pid/d'                                                                 s_voff_fd_runs run
+hmut "helper: closes configure too"    '/" configure "/d'                                                                s_voff_configure
+hmut "helper: whatever it maps"        '/\/maps" 2> \/dev\/null/ s/grep -q .* && left+=/left+=/'                          s_voff_unmapped
+hmut "helper: any binary"              '/== \*\/firedancer \]\] || continue$/d'                                           s_voff_other_binary
 
 rm -rf "$WORK"
 results_banner

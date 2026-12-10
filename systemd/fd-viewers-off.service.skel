@@ -1,0 +1,17 @@
+# SKELETON, optional - no script installs it: copy systemd/fd-viewers-off to /usr/local/sbin/fd-viewers-off (mode 755) and this
+# file to /etc/systemd/system/fd-viewers-off.service, then systemctl daemon-reload && systemctl enable fd-viewers-off.service.
+# fd-viewers-off.service - before every start of firebam.service: closes the viewers (firedancer watch) that keep the previous run's huge pages.
+# Pulled in by /etc/systemd/system/firebam.service.wants/fd-viewers-off.service, a Wants: its failure or its time limit never stops FD's start.
+[Unit]
+Description=fd-viewers-off: close what still maps the previous Firedancer run's memory
+Before=firebam.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fd-viewers-off
+TimeoutStartSec=10
+TimeoutStartFailureMode=kill
+
+[Install]
+WantedBy=firebam.service

@@ -1,0 +1,20 @@
+# SKELETON, optional - no script installs it: copy systemd/fd-vh-boot to /usr/local/sbin/fd-vh-boot (mode 755) and this file to
+# /etc/systemd/system/fd-vh-boot.service, then systemctl daemon-reload && systemctl enable fd-vh-boot.service.
+# fd-vh-boot.service - runs fd-vh-boot before every start of firebam.service, the automatic ones too.
+# Pulled in by /etc/systemd/system/firebam.service.wants/fd-vh-boot.service, a Wants: its failure or its time limit never stops FD's start.
+# firebam.service itself (its ExecStartPre, its drop-ins) is not changed.
+[Unit]
+Description=fd-vh-boot: FD's boot identity gets its vote-history file back
+Before=firebam.service
+# If the vote-history folder is on a filesystem that is mounted late at boot (nofail), uncomment this and name the folder.
+#RequiresMountsFor=<the vote-history folder>
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fd-vh-boot
+TimeoutStartSec=10
+TimeoutStartFailureMode=kill
+
+[Install]
+WantedBy=firebam.service
