@@ -22,6 +22,7 @@
 #   (14) the gauge parser
 #   (15) SIGTERM: exit 0, no command
 #   (16) the banner's bound and margin; the Telegram token never in an argument or a log; the heartbeat
+#   (17) rule R: a validator whose MainPID changed (0 included) restarted - no demote, no kill; the same or an unreadable one - the rungs act
 #
 # harness: tests/lib/harness.sh - ok/bad + banners, paths, load_seam, mutate().
 set +e
@@ -75,6 +76,7 @@ EOS
     chmod +x "$FK/fdbin"
     echo unstaked > "$FK/fdbin.effect"          # by default the demote works
     echo staked > "$FK/identity"
+    echo 1000 > "$FK/mainpid"                   # what systemctl answers for MainPID
     : > "$FK/events"; : > "$FK/pages"; : > "$FK/log"
     FD_BIN="$FK/fdbin"; FD_CONFIG="$FK/config.toml"; UNSTAKED_KEYPAIR="$FK/unstaked.json"; FD_UNIT=firebam.service
     STAKED_PUBKEY=$SPK; FDH_UNSTAKED_PUBKEY=$UPK; VOTE_PUBKEY=fake-vote-account
@@ -86,7 +88,7 @@ EOS
     V=1000; F=2000; INADM=0; RANK=7
     mono_now() { printf '%s' "$SIM_NOW"; }
     sleep() { :; }
-    timeout() { printf '%s %s %s\n' "$1" "$2" "$3" >> "$FK/timeout.args"; shift 3; "$@"; }
+    timeout() { printf '%s\n' "$*" >> "$FK/timeout.args"; shift 3; "$@"; }
     curl() { sim_curl "$@"; }
     systemctl() { sim_systemctl "$@"; }
     eval "$(declare -f fdh_send_telegram | sed '1s/^fdh_send_telegram /fdh_real_send_telegram /')"
@@ -122,7 +124,12 @@ sim_curl() {
 sim_systemctl() {
     printf '%s\n' "$*" >> "$FK/systemctl.calls"
     case "$1" in
-        show) printf '/system.slice/firebam.service\n' ;;
+        show)
+            if [[ "$3" == MainPID ]]; then
+                [[ -f "$FK/mainpid.fail" ]] && return 1
+                cat "$FK/mainpid"
+            else printf '/system.slice/firebam.service\n'
+            fi ;;
         kill)
             [[ -f "$FK/kill.fails" ]] && return 0
             rm -f "$FK/cg/system.slice/firebam.service/cgroup.procs"
@@ -177,9 +184,15 @@ s_quiet() {   # every cause absent: both gauges rise every cycle for 300 s
 }
 # ── (2) arming ────────────────────────────────────────────────────────────────────────────────────────────────
 s_arm_secs() {
+    ARM_SECS=60
     drive 100 h_v_flat
-    [[ "$FIRST" == 60 ]] && grep -q 'rung V' "$FK/pages" && echo "pass: the vote gauge never rises: nothing before ARM_SECS, demote at +60 s" \
+    [[ "$FIRST" == 60 ]] && grep -q 'rung V' "$FK/pages" && echo "pass: the vote gauge never rises: nothing before ARM_SECS 60, demote at +60 s" \
         || echo "FAIL: first demote at ${FIRST:-never} (want 60 = ARM_SECS)"
+}
+s_arm_default() {
+    drive 100 h_v_flat
+    [[ "$FIRST" == 30 ]] && grep -q 'rung V' "$FK/pages" && echo "pass: the default ARM_SECS is 30: the vote gauge never rises, demote at +30 s" \
+        || echo "FAIL: first demote at ${FIRST:-never} (want 30)"
 }
 s_arm_short() {
     ARM_SECS=20
@@ -188,8 +201,9 @@ s_arm_short() {
 }
 h_one_rise() { (( $1 >= 10 )) && V=1001; F=$(( 2000 + $1 )); }
 s_arm_rise() {
+    ARM_SECS=60
     drive 100 h_one_rise
-    [[ "$FIRST" == 40 ]] && echo "pass: one rise at +10 s arms V: demote at +40 s, before ARM_SECS" || echo "FAIL: first demote at ${FIRST:-never} (want 40)"
+    [[ "$FIRST" == 40 ]] && echo "pass: one rise at +10 s arms V: demote at +40 s, before ARM_SECS 60" || echo "FAIL: first demote at ${FIRST:-never} (want 40)"
 }
 h_lower() { if (( $1 <= 40 )); then V=$(( 5000 + $1 )); else V=$(( 5000 - $1 )); fi; F=$(( 2000 + $1 )); }
 s_lower_is_no_rise() {
@@ -297,10 +311,11 @@ s_id_gone_quiet() { drive 200 h_id_gone_quiet; [[ "$(ncalls)" == 0 ]] && echo "p
 # ── (10) outcomes ─────────────────────────────────────────────────────────────────────────────────────────────
 s_out_ok() {
     ROOT_STALL_SECS=10; drive 60 h_f_flat
-    local want="CALL [set-identity] [$UNSTAKED_KEYPAIR] [--config] [$FD_CONFIG]"
-    [[ "$FIRST" == 10 && "$(ncalls)" == 1 && "$(cat "$FK/fdbin.calls")" == "$want" && "$(head -1 "$FK/timeout.args")" == "-k 3 10" && "$(npage "FD HOLDER DEMOTED")" == 1 ]] \
+    local want="CALL [set-identity] [$UNSTAKED_KEYPAIR] [--config] [$FD_CONFIG]" t
+    t=$(grep -F -e " $FD_BIN " "$FK/timeout.args")
+    [[ "$FIRST" == 10 && "$(ncalls)" == 1 && "$(cat "$FK/fdbin.calls")" == "$want" && "$t" == "-k 3 10 $FD_BIN set-identity "* && "$(npage "FD HOLDER DEMOTED")" == 1 ]] \
         && echo "pass: success: exact argv under 'timeout -k 3 10', one DEMOTED page, no second attempt" \
-        || echo "FAIL: first ${FIRST:-never}, calls $(ncalls) [$(head -1 "$FK/fdbin.calls" 2>/dev/null)], timeout [$(head -1 "$FK/timeout.args" 2>/dev/null)]"
+        || echo "FAIL: first ${FIRST:-never}, calls $(ncalls) [$(head -1 "$FK/fdbin.calls" 2>/dev/null)], timeout [$t]"
 }
 s_out_unconfirmed() {
     ROOT_STALL_SECS=10; echo down > "$FK/fdbin.effect"; drive 60 h_f_flat
@@ -363,6 +378,7 @@ s_kill_after_timeout() {   # s_kill_after_timeout <rc>
     k0=$(grep -v '^show ' "$FK/systemctl.calls" 2>/dev/null)
     drive 60 h_f_flat
     [[ "$k0" == "$want" && "$(nsysact)" == 1 && "$(ncalls)" == 1 && "$(npage "FD HOLDER KILLED")" == 1 && "$(npage "FD HOLDER KILL FAILED")" == 0 ]] \
+        && grep -q -x -F -e '-k 1 3 systemctl show -p ControlGroup --value firebam.service' "$FK/timeout.args" \
         && echo "pass: kill: after ONE attempt that timed out (exit $1): '$want', verified, KILLED; nothing more" \
         || echo "FAIL: systemctl [$k0] actions $(nsysact), calls $(ncalls), KILLED $(npage "FD HOLDER KILLED"), KILL FAILED $(npage "FD HOLDER KILL FAILED")"
 }
@@ -540,9 +556,17 @@ s_sigterm() {   # sent while the loop is in its pause: bash 5.2 can lose a TERM 
 s_banner() {
     fdh_banner
     local l; l=$(grep 'bound B' "$FK/log")
-    [[ "$l" == *"max(30, 30, 30, 30) + 2 + 10 = 42 s"* && "$l" == *"= 218 slots"* && "$l" == *"far less than DEMOTE_TIMEOUT"* ]] \
+    [[ "$l" == *"max(30, 30, 30, 30, 30) + 2 + 10 = 42 s"* && "$l" == *"= 218 slots"* && "$l" == *"far less than DEMOTE_TIMEOUT"* ]] \
+        && grep -q 'ARM_SECS=30 ' "$FK/log" \
         && grep -q 'DRY_RUN=false ON_DEMOTE_FAIL=page' "$FK/log" && grep -q 'staked 1111… unstaked 1111…' "$FK/log" && ! grep -q "$SPK" "$FK/log" && ! grep -q 'fake-token' "$FK/log" \
         && echo "pass: banner: B = 42 s and margin 218 slots in one line, pubkeys cut to 4, no token" \
+        || echo "FAIL: $(echo "$l" | cut -c1-220)"
+}
+s_banner_arm() {
+    ARM_SECS=90
+    fdh_banner
+    local l; l=$(grep 'bound B' "$FK/log")
+    [[ "$l" == *"max(30, 30, 30, 30, 90) + 2 + 10 = 102 s"* && "$l" == *"= 518 slots"* ]] && echo "pass: ARM_SECS is part of the bound: 90 gives B = 102 s, margin 518" \
         || echo "FAIL: $(echo "$l" | cut -c1-220)"
 }
 s_token() {
@@ -562,6 +586,93 @@ s_heartbeat() {
         && echo "pass: one heartbeat a minute (3 in 150 s) with identity, tenure, gauges and DRY_RUN" \
         || echo "FAIL: heartbeats $n: $(grep 'heartbeat:' "$FK/log" | tail -1 | cut -c1-200)"
 }
+# ── (17) rule R: a restarted validator is not a hung holder ───────────────────────────────────────────────────
+# From +20 s the validator answers nothing (no RPC, no metrics). What systemd says about its MainPID decides: another number, 0
+# included, means that process is gone - nothing to demote; the same number, or no answer, means it hangs - H demotes.
+nrestarted()   { npage "FD HOLDER: VALIDATOR RESTARTED"; }
+h_silent()     { h_rise "$1"; if (( $1 >= 20 )); then echo down > "$FK/identity"; : > "$FK/metrics.down"; fi; }
+h_restarts()   { h_silent "$1"; (( $1 == 30 )) && echo 2000 > "$FK/mainpid"; }
+h_exits()      { h_silent "$1"; (( $1 == 30 )) && echo 0 > "$FK/mainpid"; }
+h_pid_fails()  { h_silent "$1"; (( $1 == 20 )) && : > "$FK/mainpid.fail"; }
+h_pid_empty()  { h_silent "$1"; (( $1 == 20 )) && : > "$FK/mainpid"; }
+s_r_gone() {   # s_r_gone <hook> <label>: no demote, no kill
+    ON_DEMOTE_FAIL=kill; VOTE_STALL_SECS=600; ROOT_STALL_SECS=600
+    drive 120 "$1"
+    [[ "$(ncalls)" == 0 && "$(nsysact)" == 0 && "$(nrestarted)" == 1 ]] && grep -q 'MainPID of firebam.service was 1000, is now' "$FK/log" \
+        && echo "pass: $2: no demote and no kill in 120 s, one VALIDATOR RESTARTED page" \
+        || echo "FAIL: $2: calls $(ncalls) (first at ${FIRST:-never}), systemctl actions $(nsysact), RESTARTED pages $(nrestarted)"
+}
+s_r_hung() {   # s_r_hung <hook> <label>: H acts at +50 s, 30 s after the silence began
+    VOTE_STALL_SECS=600; ROOT_STALL_SECS=600
+    drive 90 "$1"
+    [[ "$FIRST" == 50 && "$(nrestarted)" == 0 ]] && grep -q 'rung H' "$FK/pages" \
+        && echo "pass: $2: H demotes at +50 s" \
+        || echo "FAIL: $2: first demote at ${FIRST:-never} (want 50, rung H), RESTARTED pages $(nrestarted)"
+}
+s_r_off() {   # s_r_off <MainPID when the tenure begins>: no usable MainPID - the rule is off for that tenure
+    echo "$1" > "$FK/mainpid"
+    VOTE_STALL_SECS=600; ROOT_STALL_SECS=600
+    drive 90 h_restarts
+    [[ "$FIRST" == 50 && "$(nrestarted)" == 0 ]] && grep -q 'rule R is off for this tenure' "$FK/log" \
+        && echo "pass: MainPID '$1' when the tenure began: the rule is off, H demotes at +50 s, and the log says so" \
+        || echo "FAIL: MainPID '$1' at the start: first demote at ${FIRST:-never} (want 50), RESTARTED pages $(nrestarted)"
+}
+h_back_then_silent() {   # restarts at +30, staked again as the new process at +60, silent again from +80
+    h_rise "$1"
+    (( $1 == 30 )) && echo 2000 > "$FK/mainpid"
+    if (( $1 >= 20 && $1 < 60 )) || (( $1 >= 80 )); then echo down > "$FK/identity"; : > "$FK/metrics.down"
+    else echo staked > "$FK/identity"; rm -f "$FK/metrics.down"
+    fi
+}
+s_r_next_tenure() {
+    VOTE_STALL_SECS=600; ROOT_STALL_SECS=600
+    drive 130 h_back_then_silent
+    [[ "$FIRST" == 110 && "$(nrestarted)" == 1 ]] && echo "pass: the next tenure belongs to the new process: when it hangs, H demotes at +110 s" \
+        || echo "FAIL: first demote at ${FIRST:-never} (want 110), RESTARTED pages $(nrestarted)"
+}
+h_restart_at12() { h_f_flat "$1"; (( $1 == 12 )) && echo 2000 > "$FK/mainpid"; }
+s_r_pending() {   # s_r_pending <hook>: kill mode, the demote fails at +10 s
+    ON_DEMOTE_FAIL=kill; ROOT_STALL_SECS=10; rm -f "$FK/fdbin.effect"; echo 1 > "$FK/fdbin.rc"
+    drive 20 "$1"
+    if [[ "$1" == h_restart_at12 ]]; then
+        [[ "$(ncalls)" == 1 && "$(nkill)" == 0 && "$(nrestarted)" == 1 ]] \
+            && echo "pass: restarted after a failed demote: no second attempt and NO kill" \
+            || echo "FAIL: calls $(ncalls) (want 1), kills $(nkill) (want 0), RESTARTED pages $(nrestarted)"
+    else
+        [[ "$(nkill)" == 1 && "$(nrestarted)" == 0 ]] && echo "pass: the same MainPID: the second failure kills" \
+            || echo "FAIL: kills $(nkill) (want 1), RESTARTED pages $(nrestarted)"
+    fi
+}
+s_r_pending_gap() {   # s_r_pending_gap <MainPID after the freeze>: a demote failed, then the host freezes for 40 s
+    ON_DEMOTE_FAIL=kill; ROOT_STALL_SECS=10; rm -f "$FK/fdbin.effect"; echo 1 > "$FK/fdbin.rc"
+    drive 10 h_f_flat
+    SIM_NOW=$(( FDH_CYCLE_END + 40 )); echo "$1" > "$FK/mainpid"; cyc
+    if [[ "$1" != 1000 ]]; then
+        [[ "$(ncalls)" == 1 && "$(nkill)" == 0 && "$(nrestarted)" == 1 ]] \
+            && echo "pass: restarted during a freeze after a failed demote: rule R comes before G - no demote, no kill" \
+            || echo "FAIL: calls $(ncalls) (want 1), kills $(nkill) (want 0), RESTARTED pages $(nrestarted)"
+    else
+        [[ "$(ncalls)" == 2 && "$(nkill)" == 1 && "$(nrestarted)" == 0 ]] && grep -q 'rung G' "$FK/pages" \
+            && echo "pass: the same MainPID after the freeze: G demotes, and the second failure kills" \
+            || echo "FAIL: calls $(ncalls) (want 2), kills $(nkill) (want 1), RESTARTED pages $(nrestarted)"
+    fi
+}
+s_r_asks_when_blind() {
+    drive 300 h_rise
+    local n; n=$(grep -c 'show -p MainPID' "$FK/systemctl.calls")
+    [[ "$n" == 1 ]] && grep -q -x -F -e '-k 1 2 systemctl show -p MainPID --value firebam.service' "$FK/timeout.args" \
+        && echo "pass: a healthy tenure reads MainPID once, when it begins, under 'timeout -k 1 2'" \
+        || echo "FAIL: MainPID read $n times in 300 s (want 1)"
+}
+no_systemctl() { command() { [[ "$2" != systemctl ]] && builtin command "$@"; }; }
+s_r_no_systemctl() { no_systemctl; s_r_hung h_restarts "no systemctl on the host"; }
+s_r_start_no_systemctl() {
+    start_world; no_systemctl
+    ( fdh_startup_checks ) > /dev/null 2>&1; local rc=$?
+    [[ $rc == 0 && "$(nerr)" == 0 ]] && grep -q 'WARN.*systemctl not found: rule R is off' "$FK/log" \
+        && echo "pass: no systemctl: the daemon starts, with a warning that rule R is off" \
+        || echo "FAIL: rc $rc, ERROR lines $(nerr)"
+}
 
 # ── run ───────────────────────────────────────────────────────────────────────────────────────────────────────
 echo ""; echo "─── (1) V: our votes stop appearing in reward certificates ───"
@@ -569,6 +680,7 @@ check "(1) V" "$FDH" s_v_stall
 check "(1) control" "$FDH" s_quiet
 echo ""; echo "─── (2) arming ───"
 check "(2a) ARM_SECS" "$FDH" s_arm_secs
+check "(2a) the default" "$FDH" s_arm_default
 check "(2b) ARM_SECS short" "$FDH" s_arm_short
 check "(2c) the first rise arms" "$FDH" s_arm_rise
 check "(2d) a falling vote gauge" "$FDH" s_lower_is_no_rise
@@ -667,6 +779,7 @@ DRY_RUN DRY_RUN=
 ALERT_THROTTLE ALERT_THROTTLE=59
 UNSTAKED_KEYPAIR echo "$SPK" > "$FK/identity.pub"
 FD_CONFIG fdh_config_identity_key() { echo keys/identity.json; }
+ON_DEMOTE_FAIL ON_DEMOTE_FAIL=kill; no_systemctl
 EOS
 if command -v python3 > /dev/null 2>&1 && python3 -I -c 'import tomllib' > /dev/null 2>&1; then
     check "(13k) real keys" "$FDH" s_real_keys good
@@ -694,8 +807,25 @@ echo ""; echo "─── (15) SIGTERM ───"
 check "(15)" "$FDH" s_sigterm
 echo ""; echo "─── (16) banner, token, heartbeat ───"
 check "(16a)" "$FDH" s_banner
+check "(16a) ARM_SECS in B" "$FDH" s_banner_arm
 check "(16b)" "$FDH" s_token
 check "(16c)" "$FDH" s_heartbeat
+echo ""; echo "─── (17) rule R: a restarted validator is not a hung holder ───"
+check "(17a) restarted during H" "$FDH" s_r_gone h_restarts "a new MainPID 10 s into the silence"
+check "(17a) control: same MainPID" "$FDH" s_r_hung h_silent "the same MainPID"
+check "(17b) MainPID 0" "$FDH" s_r_gone h_exits "MainPID 0 10 s into the silence"
+check "(17c) control: systemctl fails" "$FDH" s_r_hung h_pid_fails "systemctl fails"
+check "(17c) control: no answer" "$FDH" s_r_hung h_pid_empty "an empty answer"
+check "(17d) 0 at the start" "$FDH" s_r_off 0
+check "(17d) not a number at the start" "$FDH" s_r_off "n/a"
+check "(17e) the next tenure" "$FDH" s_r_next_tenure
+check "(17f) failed demote, then restart" "$FDH" s_r_pending h_restart_at12
+check "(17f) control" "$FDH" s_r_pending h_f_flat
+check "(17g) restart during a freeze" "$FDH" s_r_pending_gap 2000
+check "(17g) control" "$FDH" s_r_pending_gap 1000
+check "(17h) asks only when blind" "$FDH" s_r_asks_when_blind
+check "(17i) no systemctl" "$FDH" s_r_no_systemctl
+check "(17i) start without systemctl" "$FDH" s_r_start_no_systemctl
 
 # ── (M) mutants: each rule broken on a copy of the daemon, and the scenario that holds it must turn red ───────
 # A mutant counts only when it parses and its scenario answers FAIL: (a mutant that merely crashes the world is "no verdict", a red).

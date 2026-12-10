@@ -18,6 +18,8 @@ ExecStart=/opt/solana-failover/solana-fd-holder.sh
 Restart=always
 RestartSec=2
 RestartPreventExitStatus=3
+# bash can lose a SIGTERM: do not let a stop wait for systemd's default 90 s
+TimeoutStopSec=10
 SyslogIdentifier=solana-fd-holder
 
 [Install]
