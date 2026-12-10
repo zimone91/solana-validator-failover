@@ -1,7 +1,7 @@
 # Solana Validator Failover
 
 [![ci](https://github.com/zimone91/solana-validator-failover/actions/workflows/ci.yml/badge.svg)](https://github.com/zimone91/solana-validator-failover/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-65%20suites-brightgreen)](tests/run_all.sh)
+[![tests](https://img.shields.io/badge/tests-66%20suites-brightgreen)](tests/run_all.sh)
 [![bash](https://img.shields.io/badge/bash-3.2%20%C2%B7%205.2-brightgreen)](.github/workflows/ci.yml)
 [![shellcheck](https://img.shields.io/badge/shellcheck-clean-brightgreen)](.github/workflows/ci.yml)
 [![strace](https://img.shields.io/badge/strace-no%20network-brightgreen)](tests/strace-hermetic.sh)
@@ -284,7 +284,7 @@ Details and the residual-risk analysis: [docs/SAFETY.md](docs/SAFETY.md).
 ```bash
 cd tests && bash run_all.sh
 ```
-65 suites, parse-clean on bash 3.2+ (CI runs them on both bash 3.2 and 5.2). They drive the real self-fence / takeover / timing functions with
+66 suites, parse-clean on bash 3.2+ (CI runs them on both bash 3.2 and 5.2). They drive the real self-fence / takeover / timing functions with
 mocked I/O, and each safety fix ships with a control that fails when the fix is reverted. At the syscall level, `tests/strace-hermetic.sh`
 (CI's strace job, ubuntu-24.04) fails on any inet socket in the whole run. These are function-level tests — they do **not** prove cross-process
 ordering between two live systemd services; the live runs on the test pair are in [docs/FAILOVER-OVERVIEW.md](docs/FAILOVER-OVERVIEW.md#live-fault-tests),

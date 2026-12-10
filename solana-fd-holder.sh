@@ -1,0 +1,589 @@
+#!/bin/bash
+# solana-fd-holder.sh - the holder fence for a validator that runs full Firedancer (FireBAM) and may hold the staked identity.
+#
+# One job: when this validator can no longer be trusted to be voting where the cluster sees it, switch it to its own UNSTAKED
+# identity within a known time. The spare on the other host takes the staked identity only after that time has passed.
+# It reads this host only (getIdentity on the local RPC, the local metrics endpoint) and has one action:
+#     $FD_BIN set-identity $UNSTAKED_KEYPAIR --config $FD_CONFIG
+# It never needs the staked key (STAKED_PUBKEY is a public key) and never starts or reconfigures the validator. The one exception is
+# opt-in: ON_DEMOTE_FAIL=kill sends SIGKILL to every process of FD_UNIT when the demote does not work; the unit's own Restart= then
+# brings the validator back on its boot identity, which must be the unstaked one (checked at start).
+#
+# The rungs, only while the node was last seen STAKED, at most one demote per cycle, in this order:
+#   G  this cycle started GAP_SECS or more after the previous one ended (the host was frozen or suspended); decided before any read
+#   H  the vote gauge or the root gauge unreadable for UNREADABLE_SECS without a break
+#   V  no vote of ours in a reward certificate for VOTE_STALL_SECS; armed by the tenure's first one, or ARM_SECS after the tenure
+#      began; held (a page instead) while the vote account is inadmissible or the node is not in the epoch's stake set
+#   F  the root has not advanced for ROOT_STALL_SECS
+# Bound: B = max(VOTE_STALL_SECS, ROOT_STALL_SECS, UNREADABLE_SECS, GAP_SECS) + CHECK_INTERVAL + DEMOTE_TIMEOUT seconds. The
+# spare's AG_TAKE_MARGIN_SLOTS must cover it: ceil(5 x B) + 8 slots (printed at start).
+#
+# Config: a bash env file, default /opt/solana-failover/fd-holder.env (FD_HOLDER_ENV=<path> reads another one); template:
+# fd-holder.env.example. Unit: systemd/solana-fd-holder.service.skel. Tests: tests/test_fd_holder.sh.
+# Needs: bash, curl, jq, awk, timeout, flock, python3 3.11+ (tomllib), and systemctl for ON_DEMOTE_FAIL=kill.
+
+# bash 5.2 made "&" special in ${var//pat/replacement}; this repository is written against the older behaviour.
+shopt -u patsub_replacement 2>/dev/null || true
+export LC_ALL=C
+
+# ========================= CONFIG (defaults; the env file overrides) =========
+FD_BIN=""
+FD_CONFIG=""
+FD_UNIT="firebam.service"
+UNSTAKED_KEYPAIR=""
+STAKED_PUBKEY=""
+VOTE_PUBKEY=""
+LOCAL_RPC="http://127.0.0.1:8899"
+METRICS_URL="http://127.0.0.1:7999/metrics"
+CHECK_INTERVAL=2
+VOTE_STALL_SECS=30
+ROOT_STALL_SECS=30
+UNREADABLE_SECS=30
+GAP_SECS=30
+ARM_SECS=60
+DEMOTE_TIMEOUT=10
+ON_DEMOTE_FAIL=page
+DRY_RUN=true
+ALERT_THROTTLE=600
+LOG_FILE=/var/log/solana-fd-holder.log
+STATE_DIR=/run/solana-fd-holder
+TELEGRAM_BOT_TOKEN=""
+TELEGRAM_CHAT_ID=""
+
+FDH_CGROUP_ROOT=/sys/fs/cgroup              # where the unit's cgroup lives (the tests point it at a fake tree)
+FDH_FAIL_PAGE_SECS=60                        # a demote or a kill that keeps failing pages at most this often
+FDH_PUBKEY_RE='^[1-9A-HJ-NP-Za-km-z]{32,44}$'
+
+# ========================= STATE =============================================
+FDH_UNSTAKED_PUBKEY=""                       # derived at start from UNSTAKED_KEYPAIR
+FDH_LAST_KNOWN=unknown                       # staked | not-staked | unknown (no identity read yet)
+FDH_ID=unreadable                            # this cycle's reading: staked | unstaked | other | unreadable
+FDH_ID_PUBKEY=""
+FDH_V=""; FDH_F=""; FDH_INADM=""; FDH_RANK=""   # this cycle's gauges, "" = unreadable
+FDH_CYCLE_END=""                             # the second the previous cycle ended
+FDH_RUNG_TEXT=""                             # why the current demote runs
+FDH_RB=unreadable                            # the last read-back after a demote
+FDH_OTHER_PAGED_AT=""; FDH_FAIL_PAGED_AT=""; FDH_KILLFAIL_PAGED_AT=""; FDH_HB_AT=""
+
+fdh_reset_tenure() {   # everything that belongs to one staked tenure
+    FDH_TENURE_START=""
+    FDH_V_VAL=""; FDH_F_VAL=""               # the last readable value of each gauge
+    FDH_V_RISE=""; FDH_F_RISE=""             # when each last rose, or the tenure began
+    FDH_V_ROSE=0                             # 1 = a vote rise seen in this tenure
+    FDH_UNREADABLE_SINCE=""
+    FDH_PENDING=""                           # the rung of a demote that failed: retried every cycle
+    FDH_OTHER_FAILS=0                        # failed attempts that did not time out (ON_DEMOTE_FAIL=kill)
+    FDH_DRY_PAGED_AT=""; FDH_HELD_PAGED_AT=""
+}
+fdh_reset_tenure
+
+# ========================= CLOCK =============================================
+# Whole seconds of /proc/uptime: it never steps, and it counts the time the host was suspended, so a freeze shows as a gap.
+# Every timer reads the clock through this function only.
+mono_now() {
+    local up _
+    read -r up _ < /proc/uptime 2>/dev/null || return 1
+    printf '%s' "${up%%.*}"
+}
+
+# ========================= LOG AND PAGES =====================================
+log() {
+    local level="$1" msg
+    shift
+    msg="[$(date -u +"%F %T")] [$level] $*"
+    printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || printf '%s\n' "$msg" >&2
+    [[ -t 1 ]] && printf '%s\n' "$msg"
+    return 0
+}
+log_info()  { log INFO "$@"; }
+log_warn()  { log WARN "$@"; }
+log_error() { log ERROR "$@"; }
+
+fdh_page_text() { printf '%s\n%s\nhost %s, vote account %s' "$1" "$2" "${HOSTNAME:-unknown}" "$VOTE_PUBKEY"; }
+
+fdh_send_telegram() {   # <text>. The token reaches curl in its config on stdin, never as an argument.
+    local out rc
+    [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] || return 0
+    out=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" \
+        | curl -s -m 10 --config - --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text=$1" 2>/dev/null 8>&-)
+    rc=$?
+    [[ $rc -eq 0 ]] || { log_warn "Telegram send failed (curl exit $rc)"; return 1; }
+    [[ "$out" == *'"ok":true'* ]] || { log_warn "Telegram did not accept the page"; return 1; }
+    return 0
+}
+
+fdh_page() {   # <title> <detail>: into the log, then to Telegram in the background - a page never delays the act
+    log_warn "PAGE: $1 - $2"
+    [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] || return 0
+    ( exec 8>&-; fdh_send_telegram "$(fdh_page_text "$1" "$2")" ) < /dev/null > /dev/null 2>&1 &
+}
+
+fdh_page_now() {   # the same in the foreground, for a copy that exits right after
+    log_warn "PAGE: $1 - $2"
+    fdh_send_telegram "$(fdh_page_text "$1" "$2")"
+}
+
+fdh_due() {   # fdh_due <stamp variable> <interval> <now>: true, and stamps it, when the last one was <interval> or more ago
+    local last="${!1}"
+    [[ -z "$last" ]] || (( $3 - last >= $2 )) || return 1
+    printf -v "$1" '%s' "$3"
+}
+
+# ========================= START =============================================
+fdh_load_env() {
+    local f="${FD_HOLDER_ENV:-/opt/solana-failover/fd-holder.env}"
+    if [[ -f "$f" ]]; then
+        # shellcheck disable=SC1090
+        source "$f"
+    else
+        log_warn "no config file $f: the defaults apply"
+    fi
+}
+
+# One fence per node: a second copy logs, pages once and exits 3 (the unit does not restart that status). A guard, not a gate:
+# without flock, or with a lock file that cannot be opened, the daemon starts - a missing fence is the larger loss.
+fdh_single_instance() {
+    local lf="$STATE_DIR/.fd-holder.lock" um rc
+    ( umask 077; mkdir -p "$STATE_DIR" ) 2>/dev/null
+    command -v flock > /dev/null 2>&1 || { log_warn "flock not found: the single-instance guard is off"; return 0; }
+    um=$(umask); umask 077
+    { exec 8>>"$lf"; } 2>/dev/null; rc=$?
+    umask "$um"
+    [[ $rc -eq 0 ]] || { log_warn "cannot open $lf: the single-instance guard is off"; return 0; }
+    flock -n -E 77 8; rc=$?
+    case $rc in
+        0) return 0 ;;
+        77) log_error "another copy holds $lf: this one exits 3 and changes nothing"
+            fdh_page_now "FD HOLDER SECOND INSTANCE REFUSED" "another copy holds $lf; this one exits and changes nothing"
+            exit 3 ;;
+        *) log_warn "flock failed (exit $rc) on $lf: the single-instance guard is off"; return 0 ;;
+    esac
+}
+
+fdh_refuse() {   # <why, naming the setting>: one ERROR line, one page, exit 1
+    log_error "REFUSED to start: $1"
+    fdh_page_now "FD HOLDER REFUSED TO START" "$1"
+    exit 1
+}
+
+fdh_int() {   # <knob> <min> [max]: a canonical whole number - base 10, no leading zero (bash would read one as octal)
+    local v="${!1}" re='^(0|[1-9][0-9]{0,8})$'
+    [[ "$v" =~ $re ]] || fdh_refuse "$1 must be a whole number in base 10 without a leading zero (got '$v')"
+    [[ $v -ge $2 ]] || fdh_refuse "$1 must be at least $2 (got $v)"
+    [[ -z "${3:-}" || $v -le $3 ]] || fdh_refuse "$1 must be at most $3 (got $v)"
+}
+
+fdh_loopback_url() {
+    local re='^http://(127\.[0-9]+\.[0-9]+\.[0-9]+|localhost|\[::1\])(:[0-9]+)?(/.*)?$'
+    [[ "$1" =~ $re ]]
+}
+
+# The public half of a keypair file (bytes 32..63 of the 64-byte JSON array) in base58. Errors on stdout, status 1. The key
+# bytes never leave python.
+fdh_pubkey_of_keyfile() {
+    python3 -I -c '
+import json, sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        d = json.load(f)
+    if type(d) is not list or len(d) != 64 or any(type(x) is not int or not 0 <= x <= 255 for x in d):
+        raise ValueError
+except Exception as e:
+    print("not a readable keypair file, a JSON array of 64 bytes (%s)" % type(e).__name__)
+    sys.exit(1)
+A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+pub = bytes(d[32:])
+n = int.from_bytes(pub, "big")
+s = ""
+while n:
+    n, r = divmod(n, 58)
+    s = A[r] + s
+print("1" * (len(pub) - len(pub.lstrip(b"\0"))) + s)
+' "$1" 2>/dev/null
+}
+
+# [paths] identity_key of a Firedancer config.toml: the identity the validator boots with. Errors on stdout, status 1.
+fdh_config_identity_key() {
+    python3 -I -c '
+import sys
+try:
+    import tomllib
+except ImportError:
+    print("python3 has no tomllib: Python 3.11 or newer is required")
+    sys.exit(1)
+try:
+    with open(sys.argv[1], "rb") as f:
+        c = tomllib.load(f)
+except Exception as e:
+    print("cannot be read as TOML (%s)" % type(e).__name__)
+    sys.exit(1)
+p = c.get("paths")
+k = p.get("identity_key") if type(p) is dict else None
+if type(k) is not str or not k:
+    print("[paths] identity_key is not set")
+    sys.exit(1)
+print(k)
+' "$1" 2>/dev/null
+}
+
+# base58 of exactly 32 bytes? The value goes to python on stdin, so a private key pasted here by mistake never shows in the
+# process list.
+fdh_is_pubkey() {
+    printf '%s' "$1" | python3 -I -c '
+import sys
+s = sys.stdin.read()
+A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+if not 32 <= len(s) <= 44 or any(ch not in A for ch in s):
+    sys.exit(1)
+n = 0
+for ch in s:
+    n = n * 58 + A.index(ch)
+zeros = len(s) - len(s.lstrip("1"))
+sys.exit(0 if zeros + (n.bit_length() + 7) // 8 == 32 else 1)
+' 2>/dev/null
+}
+
+fdh_startup_checks() {   # every setting; the first that breaks a rule refuses the start. Sets FDH_UNSTAKED_PUBKEY.
+    local t u idk i
+    for t in curl jq awk timeout python3; do
+        command -v "$t" > /dev/null 2>&1 || fdh_refuse "the tool '$t' is not installed"
+    done
+    [[ "$(mono_now)" =~ ^[0-9]+$ ]] || fdh_refuse "cannot read /proc/uptime, the clock every timer uses"
+    [[ "$FD_BIN" == /* && -f "$FD_BIN" && -x "$FD_BIN" ]] || fdh_refuse "FD_BIN must be the absolute path of an executable file (got '$FD_BIN')"
+    [[ "$FD_CONFIG" == /* && -f "$FD_CONFIG" && -r "$FD_CONFIG" ]] || fdh_refuse "FD_CONFIG must be the absolute path of a readable file (got '$FD_CONFIG')"
+    [[ "$UNSTAKED_KEYPAIR" == /* && -f "$UNSTAKED_KEYPAIR" && -r "$UNSTAKED_KEYPAIR" ]] || fdh_refuse "UNSTAKED_KEYPAIR must be the absolute path of a readable key file"
+    [[ -n "$FD_UNIT" ]] || fdh_refuse "FD_UNIT is empty"
+    [[ -n "$VOTE_PUBKEY" ]] || fdh_refuse "VOTE_PUBKEY is required (the pages name it)"
+    fdh_loopback_url "$LOCAL_RPC" || fdh_refuse "LOCAL_RPC must be an http URL on loopback (127.x, localhost or [::1]): the fence reads this host only (got '$LOCAL_RPC')"
+    fdh_loopback_url "$METRICS_URL" || fdh_refuse "METRICS_URL must be an http URL on loopback (127.x, localhost or [::1]): the fence reads this host only (got '$METRICS_URL')"
+    fdh_int CHECK_INTERVAL 1 5
+    fdh_int VOTE_STALL_SECS 10
+    fdh_int ROOT_STALL_SECS 10
+    fdh_int UNREADABLE_SECS 10
+    fdh_int GAP_SECS 20
+    fdh_int ARM_SECS 20
+    fdh_int DEMOTE_TIMEOUT 5 30
+    fdh_int ALERT_THROTTLE 60
+    [[ "$ON_DEMOTE_FAIL" == page || "$ON_DEMOTE_FAIL" == kill ]] || fdh_refuse "ON_DEMOTE_FAIL must be exactly 'page' or 'kill' (got '$ON_DEMOTE_FAIL')"
+    [[ "$DRY_RUN" == true || "$DRY_RUN" == false ]] || fdh_refuse "DRY_RUN must be exactly 'true' or 'false' (got '$DRY_RUN')"
+    [[ "$ON_DEMOTE_FAIL" != kill ]] || command -v systemctl > /dev/null 2>&1 || fdh_refuse "ON_DEMOTE_FAIL=kill needs systemctl"
+    fdh_is_pubkey "$STAKED_PUBKEY" || fdh_refuse "STAKED_PUBKEY must be the staked identity's PUBLIC key, base58 of 32 bytes (got ${#STAKED_PUBKEY} characters)"
+    u=$(fdh_pubkey_of_keyfile "$UNSTAKED_KEYPAIR") || fdh_refuse "UNSTAKED_KEYPAIR $UNSTAKED_KEYPAIR: $u"
+    [[ "$u" != "$STAKED_PUBKEY" ]] || fdh_refuse "STAKED_PUBKEY is the key in UNSTAKED_KEYPAIR: the unstaked key must be another key"
+    idk=$(fdh_config_identity_key "$FD_CONFIG") || fdh_refuse "FD_CONFIG $FD_CONFIG: $idk"
+    [[ "$idk" == /* && "$idk" != *'{'* ]] || fdh_refuse "FD_CONFIG [paths] identity_key must be a literal absolute path (got '$idk')"
+    i=$(fdh_pubkey_of_keyfile "$idk") || fdh_refuse "FD_CONFIG [paths] identity_key $idk: $i"
+    [[ "$i" == "$u" ]] || fdh_refuse "UNSTAKED_KEYPAIR is not the validator's boot identity: FD_CONFIG [paths] identity_key holds ${i:0:4}…, UNSTAKED_KEYPAIR holds ${u:0:4}… - the validator must always boot unstaked"   # [identity_key check]
+    FDH_UNSTAKED_PUBKEY=$u
+}
+
+fdh_banner() {
+    local m=$VOTE_STALL_SECS x b tg=empty
+    for x in $ROOT_STALL_SECS $UNREADABLE_SECS $GAP_SECS; do (( x > m )) && m=$x; done
+    b=$(( m + CHECK_INTERVAL + DEMOTE_TIMEOUT ))
+    [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] && tg=set
+    log_info "=== FD holder fence (solana-fd-holder.sh) starting ==="
+    log_info "FD_BIN=$FD_BIN FD_CONFIG=$FD_CONFIG FD_UNIT=$FD_UNIT UNSTAKED_KEYPAIR=$UNSTAKED_KEYPAIR"
+    log_info "staked ${STAKED_PUBKEY:0:4}… unstaked ${FDH_UNSTAKED_PUBKEY:0:4}… VOTE_PUBKEY=$VOTE_PUBKEY LOCAL_RPC=$LOCAL_RPC METRICS_URL=$METRICS_URL"
+    log_info "CHECK_INTERVAL=$CHECK_INTERVAL VOTE_STALL_SECS=$VOTE_STALL_SECS ROOT_STALL_SECS=$ROOT_STALL_SECS UNREADABLE_SECS=$UNREADABLE_SECS GAP_SECS=$GAP_SECS ARM_SECS=$ARM_SECS DEMOTE_TIMEOUT=$DEMOTE_TIMEOUT"
+    log_info "DRY_RUN=$DRY_RUN ON_DEMOTE_FAIL=$ON_DEMOTE_FAIL ALERT_THROTTLE=$ALERT_THROTTLE LOG_FILE=$LOG_FILE STATE_DIR=$STATE_DIR Telegram=$tg"
+    log_info "bound B = max($VOTE_STALL_SECS, $ROOT_STALL_SECS, $UNREADABLE_SECS, $GAP_SECS) + $CHECK_INTERVAL + $DEMOTE_TIMEOUT = $b s: the spare needs AG_TAKE_MARGIN_SLOTS >= ceil(5 x B) + 8 = $(( 5 * b + 8 )) slots; a demote normally takes far less than DEMOTE_TIMEOUT ($DEMOTE_TIMEOUT s)"
+    [[ "$DRY_RUN" == true ]] && log_warn "DRY_RUN=true: the fence only pages what it WOULD do; nothing is demoted"
+    return 0
+}
+
+# ========================= READS (this host only, curl -m 2) =================
+fdh_read_identity() {   # sets FDH_ID: staked | unstaked | other | unreadable
+    local body id
+    FDH_ID=unreadable
+    body=$(curl -s -m 2 --noproxy '*' -X POST -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","id":1,"method":"getIdentity"}' "$LOCAL_RPC" 2>/dev/null 8>&-) || return 0
+    id=$(printf '%s' "$body" | jq -r '.result.identity | strings' 2>/dev/null) || return 0
+    [[ "$id" =~ $FDH_PUBKEY_RE ]] || return 0
+    FDH_ID_PUBKEY=$id
+    if [[ "$id" == "$STAKED_PUBKEY" ]]; then FDH_ID=staked
+    elif [[ "$id" == "$FDH_UNSTAKED_PUBKEY" ]]; then FDH_ID=unstaked
+    else FDH_ID=other
+    fi
+}
+
+# Sets FDH_V FDH_F FDH_INADM FDH_RANK from the metrics text, "" when unreadable. A gauge is readable only when exactly one line
+# reads '<name> <digits>' or '<name>{labels} <digits>', at most 20 digits, no leading zero.
+fdh_parse_metrics() {
+    local out
+    out=$(printf '%s\n' "$1" | awk '
+        BEGIN {
+            name[1] = "replay_last_rewarded_vote_slot"; name[2] = "replay_root_slot"
+            name[3] = "replay_is_vote_account_inadmissible"; name[4] = "votor_rank"
+        }
+        {
+            for (i = 1; i <= 4; i++) {
+                if (index($0, name[i]) != 1) continue
+                rest = substr($0, length(name[i]) + 1)
+                if (rest !~ /^([{][^}]*[}])? [0-9]+$/) continue
+                sub(/^([{][^}]*[}])? /, "", rest)
+                n[i]++; val[i] = rest
+            }
+        }
+        END {
+            for (i = 1; i <= 4; i++) {
+                v = val[i] ""
+                if (n[i] == 1 && length(v) <= 20 && (v == "0" || substr(v, 1, 1) != "0")) print v; else print "-"
+            }
+        }')
+    { read -r FDH_V; read -r FDH_F; read -r FDH_INADM; read -r FDH_RANK; } <<< "$out"
+    [[ "$FDH_V" == - ]] && FDH_V=""
+    [[ "$FDH_F" == - ]] && FDH_F=""
+    [[ "$FDH_INADM" == - ]] && FDH_INADM=""
+    [[ "$FDH_RANK" == - ]] && FDH_RANK=""
+    return 0
+}
+
+fdh_read_metrics() {
+    local body
+    body=$(curl -s -m 2 --noproxy '*' "$METRICS_URL" 2>/dev/null 8>&-) || body=""
+    fdh_parse_metrics "$body"
+}
+
+fdh_gt() {   # is $1 > $2, both canonical decimal strings of up to 20 digits (bash arithmetic is signed 64-bit and cannot hold them all)
+    (( ${#1} > ${#2} )) && return 0
+    (( ${#1} < ${#2} )) && return 1
+    [[ "$1" > "$2" ]]
+}
+
+# ========================= THE TENURE ========================================
+fdh_new_tenure() {   # <now>: the node became staked
+    fdh_reset_tenure
+    FDH_LAST_KNOWN=staked
+    FDH_TENURE_START=$1
+    FDH_V_VAL=$FDH_V; FDH_F_VAL=$FDH_F
+    FDH_V_RISE=$1; FDH_F_RISE=$1                                                    # [tenure: the timers start now]
+    log_info "the node is staked: a new tenure, the stall timers start now (vote slot ${FDH_V:-unreadable}, root ${FDH_F:-unreadable})"
+}
+
+fdh_leave_staked() {   # <why>: everything is cleared; a node that is not staked never acts
+    [[ "$FDH_LAST_KNOWN" == staked ]] && log_info "the node is not staked ($1): the fence is idle"
+    fdh_reset_tenure
+    FDH_LAST_KNOWN=not-staked
+}
+
+fdh_apply_identity() {   # <now>. An unreadable identity keeps what was last known.
+    case "$FDH_ID" in
+        staked)
+            [[ "$FDH_LAST_KNOWN" == staked ]] || fdh_new_tenure "$1" ;;
+        unstaked|other)
+            [[ "$FDH_LAST_KNOWN" == not-staked ]] || fdh_leave_staked "it reads $FDH_ID"
+            if [[ "$FDH_ID" == other ]] && fdh_due FDH_OTHER_PAGED_AT "$ALERT_THROTTLE" "$1"; then
+                fdh_page "FD HOLDER: UNKNOWN IDENTITY" "the node runs ${FDH_ID_PUBKEY:0:4}…, neither the staked nor the unstaked key; the fence does not act on it - check STAKED_PUBKEY"
+            fi ;;
+    esac
+}
+
+# A rise is a value HIGHER than the last one read. A lower value is remembered and is no rise; an unreadable one changes nothing.
+fdh_update_signals() {   # <now>
+    if [[ -n "$FDH_V" ]]; then
+        if [[ -n "$FDH_V_VAL" ]] && fdh_gt "$FDH_V" "$FDH_V_VAL"; then FDH_V_RISE=$1; FDH_V_ROSE=1; fi   # [rise: vote]
+        FDH_V_VAL=$FDH_V
+    fi
+    if [[ -n "$FDH_F" ]]; then
+        if [[ -n "$FDH_F_VAL" ]] && fdh_gt "$FDH_F" "$FDH_F_VAL"; then FDH_F_RISE=$1; fi                 # [rise: root]
+        FDH_F_VAL=$FDH_F
+    fi
+    if [[ -n "$FDH_V" && -n "$FDH_F" ]]; then FDH_UNREADABLE_SINCE=""
+    elif [[ -z "$FDH_UNREADABLE_SINCE" ]]; then FDH_UNREADABLE_SINCE=$1
+    fi
+}
+
+# ========================= THE RUNGS =========================================
+fdh_rungs() {   # <now>, only for a node last seen staked: at most one demote
+    local now="$1" hold=""
+    if [[ -n "$FDH_PENDING" ]]; then fdh_demote "$FDH_PENDING" "$now"; return 0; fi
+    if [[ -n "$FDH_UNREADABLE_SINCE" ]] && (( now - FDH_UNREADABLE_SINCE >= UNREADABLE_SECS )); then            # [rung H]
+        FDH_RUNG_TEXT="H: the vote or the root gauge unreadable for $(( now - FDH_UNREADABLE_SINCE )) s"
+        fdh_demote H "$now"; return 0
+    fi
+    if (( (FDH_V_ROSE == 1 || now - FDH_TENURE_START >= ARM_SECS) && now - FDH_V_RISE >= VOTE_STALL_SECS )); then   # [rung V]
+        [[ "$FDH_INADM" == 1 ]] && hold="the vote account is inadmissible"                                  # [hold: inadmissible]
+        [[ "$FDH_RANK" == 18446744073709551615 ]] && hold="this node is not in the epoch's stake set"      # [hold: not ranked]
+        if [[ -z "$hold" ]]; then
+            FDH_RUNG_TEXT="V: no vote of ours in a reward certificate for $(( now - FDH_V_RISE )) s"
+            fdh_demote V "$now"; return 0
+        fi
+        if fdh_due FDH_HELD_PAGED_AT "$ALERT_THROTTLE" "$now"; then
+            fdh_page "FD HOLDER: VOTE STALL HELD" "no vote of ours in a reward certificate for $(( now - FDH_V_RISE )) s, but $hold: a demote would change nothing, so the fence does not demote"
+        fi
+    fi
+    if (( now - FDH_F_RISE >= ROOT_STALL_SECS )); then                                                       # [rung F]
+        FDH_RUNG_TEXT="F: the root has not advanced for $(( now - FDH_F_RISE )) s"
+        fdh_demote F "$now"
+    fi
+    return 0
+}
+
+# ========================= THE DEMOTE ========================================
+fdh_summary() {   # <now>: the last values, for the log and the pages
+    local va=- fa=-
+    [[ -n "$FDH_V_RISE" ]] && va="$(( $1 - FDH_V_RISE )) s ago"
+    [[ -n "$FDH_F_RISE" ]] && fa="$(( $1 - FDH_F_RISE )) s ago"
+    printf 'identity %s, vote slot %s (rose %s), root %s (rose %s)' "$FDH_ID" "${FDH_V_VAL:-unreadable}" "$va" "${FDH_F_VAL:-unreadable}" "$fa"
+}
+
+fdh_read_back() {   # up to 3 reads, 1 s apart: FDH_RB = unstaked | staked | other | unreadable
+    local i
+    FDH_RB=unreadable
+    for i in 1 2 3; do
+        fdh_read_identity
+        [[ "$FDH_ID" != unreadable ]] && FDH_RB=$FDH_ID
+        [[ "$FDH_ID" == unstaked ]] && return 0
+        (( i < 3 )) && sleep 1 8>&-
+    done
+    return 0
+}
+
+fdh_demote() {   # <rung> <now>: the log line first, then the act; pages go in the background
+    local rung="$1" now="$2" outf rc t0 secs line outcome="" summary
+    summary=$(fdh_summary "$now")
+    if [[ "$DRY_RUN" == true ]]; then                                                                         # [dry run]
+        if fdh_due FDH_DRY_PAGED_AT "$ALERT_THROTTLE" "$now"; then
+            fdh_page "[DRY RUN] WOULD DEMOTE" "rung $FDH_RUNG_TEXT; $summary"
+        fi
+        return 0
+    fi
+    log_warn "DEMOTE - rung $FDH_RUNG_TEXT: set-identity to the unstaked key, timeout $DEMOTE_TIMEOUT s; $summary"
+    outf="$STATE_DIR/set-identity.out"
+    : 2>/dev/null > "$outf" || outf=/dev/null                       # an unwritable state directory must never stop the demote
+    t0=$(mono_now)
+    timeout -k 3 "$DEMOTE_TIMEOUT" "$FD_BIN" set-identity "$UNSTAKED_KEYPAIR" --config "$FD_CONFIG" > "$outf" 2>&1 < /dev/null 8>&-   # [the demote]
+    rc=$?
+    secs=$(( $(mono_now) - t0 ))
+    if [[ "$outf" != /dev/null ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do log_info "set-identity: $line"; done < "$outf"
+    fi
+    log_info "set-identity: exit status $rc after $secs s"
+    fdh_read_back
+    if [[ "$FDH_RB" == unstaked ]]; then outcome="the identity reads back unstaked"                            # [read-back]
+    elif [[ $rc -eq 0 && "$FDH_RB" == unreadable ]]; then outcome="unconfirmed: the command succeeded, the identity could not be read back"
+    elif [[ "$FDH_RB" != staked && "$outf" != /dev/null ]] && grep -qF -e "already running as $FDH_UNSTAKED_PUBKEY" "$outf"; then outcome="it was already unstaked"
+    fi
+    if [[ -n "$outcome" ]]; then
+        log_warn "DEMOTED: $outcome (rung $rung, the command took $secs s)"
+        fdh_page "FD HOLDER DEMOTED" "rung $FDH_RUNG_TEXT; $outcome; the command took $secs s; $summary"
+        fdh_leave_staked "demoted"
+        return 0
+    fi
+    fdh_demote_failed "$rung" "$rc" "$secs" "$now"
+}
+
+fdh_demote_failed() {   # <rung> <exit status> <seconds> <now>
+    local how="exit status $2" timed_out=0
+    FDH_PENDING=$1                                          # retried every cycle until it works or a read says unstaked
+    if [[ $2 -eq 124 || $2 -eq 137 ]]; then timed_out=1; how="timed out (exit status $2)"
+    else FDH_OTHER_FAILS=$(( FDH_OTHER_FAILS + 1 ))
+    fi
+    log_error "DEMOTE FAILED: set-identity $how after $3 s, the identity reads $FDH_RB; retrying every cycle"
+    if fdh_due FDH_FAIL_PAGED_AT "$FDH_FAIL_PAGE_SECS" "$4"; then
+        fdh_page "FD HOLDER DEMOTE FAILED" "rung $FDH_RUNG_TEXT; set-identity $how after $3 s, the identity reads $FDH_RB; retrying every cycle"
+    fi
+    if [[ "$ON_DEMOTE_FAIL" == kill ]] && (( timed_out == 1 || FDH_OTHER_FAILS >= 2 )); then                  # [kill threshold]
+        fdh_kill_unit "$4"
+    fi
+    return 0
+}
+
+fdh_cgroup_pids() {   # <cgroup directory>: every process in it and in the groups below it, on one line
+    find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null | tr '\n' ' '
+}
+
+# SIGKILL every process of FD_UNIT, then check for up to 10 s that those processes are gone. Never 'systemctl stop': systemd
+# follows its SIGTERM with SIGCONT, which wakes a frozen validator while it still holds the staked identity. A new process of a
+# restarted unit does not count against it; a unit in which no process was found proves nothing (a wrong FD_UNIT reads so).
+fdh_kill_unit() {   # <now>
+    local cg d dir="" before="" alive now_pids p i out
+    cg=$(systemctl show -p ControlGroup --value "$FD_UNIT" 2>/dev/null 8>&-)
+    if [[ -n "$cg" ]]; then
+        for d in "$FDH_CGROUP_ROOT$cg" "$FDH_CGROUP_ROOT/systemd$cg"; do
+            if [[ -f "$d/cgroup.procs" ]]; then dir=$d; break; fi
+        done
+    fi
+    [[ -n "$dir" ]] && before=$(fdh_cgroup_pids "$dir")
+    log_warn "KILL: systemctl kill --kill-whom=all -s SIGKILL $FD_UNIT (processes in its cgroup: ${before:-none found})"
+    out=$(timeout -k 3 10 systemctl kill --kill-whom=all -s SIGKILL "$FD_UNIT" 2>&1 8>&-)                       # [the kill]
+    [[ -n "$out" ]] && log_info "systemctl kill: $out"
+    if [[ "$before" == *[0-9]* ]]; then
+        for (( i = 0; i <= 10; i++ )); do
+            now_pids=" $(fdh_cgroup_pids "$dir") "
+            alive=""
+            for p in $before; do [[ "$now_pids" == *" $p "* ]] && alive="$alive $p"; done
+            if [[ -z "$alive" ]]; then
+                log_warn "KILLED: every process that was in $FD_UNIT is gone"
+                fdh_page "FD HOLDER KILLED" "rung $FDH_RUNG_TEXT; the demote did not work, so every process of $FD_UNIT got SIGKILL; the unit's Restart= brings the validator back on its unstaked identity"
+                fdh_leave_staked "killed"
+                return 0
+            fi
+            (( i < 10 )) && sleep 1 8>&-
+        done
+    fi
+    log_error "KILL FAILED: could not confirm that the processes of $FD_UNIT are gone"
+    if fdh_due FDH_KILLFAIL_PAGED_AT "$FDH_FAIL_PAGE_SECS" "$1"; then
+        fdh_page "FD HOLDER KILL FAILED" "rung $FDH_RUNG_TEXT; the demote did not work and the kill of $FD_UNIT could not be confirmed - the node may still hold the staked identity: act now"
+    fi
+    return 1
+}
+
+# ========================= ONE CYCLE =========================================
+fdh_heartbeat() {   # <now>: one line a minute
+    local tenure=- va=- fa=- holds=none
+    fdh_due FDH_HB_AT 60 "$1" || return 0
+    if [[ "$FDH_LAST_KNOWN" == staked ]]; then
+        tenure="$(( $1 - FDH_TENURE_START )) s"
+        va="$(( $1 - FDH_V_RISE )) s ago"
+        fa="$(( $1 - FDH_F_RISE )) s ago"
+    fi
+    [[ "$FDH_INADM" == 1 ]] && holds="vote account inadmissible"
+    [[ "$FDH_RANK" == 18446744073709551615 ]] && holds="not in the stake set"
+    log_info "heartbeat: identity $FDH_ID (last seen $FDH_LAST_KNOWN), tenure $tenure, vote slot ${FDH_V:-unreadable} (rose $va), root ${FDH_F:-unreadable} (rose $fa), holds $holds, DRY_RUN=$DRY_RUN"
+}
+
+fdh_cycle() {
+    local t0 now
+    t0=$(mono_now)
+    if [[ "$FDH_LAST_KNOWN" == staked && -n "$FDH_CYCLE_END" ]] && (( t0 - FDH_CYCLE_END >= GAP_SECS )); then   # [rung G]
+        FDH_RUNG_TEXT="G: $(( t0 - FDH_CYCLE_END )) s between two cycles (the host was frozen or suspended)"
+        fdh_demote G "$t0"                                                          # decided before any read
+    else
+        fdh_read_identity
+        fdh_read_metrics
+        now=$(mono_now)
+        fdh_apply_identity "$now"
+        if [[ "$FDH_LAST_KNOWN" == staked ]]; then                                  # [staked check]
+            fdh_update_signals "$now"
+            fdh_rungs "$now"
+        fi
+    fi
+    fdh_heartbeat "$(mono_now)"
+    FDH_CYCLE_END=$(mono_now)
+}
+
+# ========================= SIGNALS AND THE LOOP ==============================
+fdh_stop() { log_info "SIG$1: stopping; the fence changes nothing on its way out"; exit 0; }
+fdh_install_traps() { trap 'fdh_stop TERM' TERM; trap 'fdh_stop INT' INT; }
+
+fdh_loop() {
+    while :; do
+        fdh_cycle
+        sleep "$CHECK_INTERVAL" 8>&- &          # no child may keep the lock: a killed daemon must be able to restart
+        wait $!
+    done
+}
+
+fdh_main() {
+    fdh_install_traps
+    fdh_load_env
+    fdh_single_instance           # exits 3 when another copy runs
+    fdh_startup_checks            # exits 1 on a bad setting
+    fdh_banner
+    fdh_loop
+}
+
+# ========================= MAIN LOOP ==========================================
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then fdh_main "$@"; fi

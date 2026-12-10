@@ -1,0 +1,24 @@
+# SKELETON - the FD holder fence (solana-fd-holder.sh) on a validator that runs full Firedancer. No script installs it: copy it to
+# /etc/systemd/system/solana-fd-holder.service on that host, put the daemon in /opt/solana-failover/ and its config in
+# /opt/solana-failover/fd-holder.env (template: fd-holder.env.example), then enable and start it.
+#
+# Deliberately NO BindsTo=, PartOf= or Requires= on the validator's unit: a restart of the validator must not stop the fence.
+# Restart=always: the fence is meant to be there whenever the host is up. Exit 3 means a second copy found the single-instance
+# lock held: that one is not restarted.
+
+[Unit]
+Description=Solana failover: FD holder fence (switch a staked Firedancer to its unstaked identity when it stops voting)
+Documentation=https://github.com/zimone91/solana-validator-failover
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/opt/solana-failover/solana-fd-holder.sh
+Restart=always
+RestartSec=2
+RestartPreventExitStatus=3
+SyslogIdentifier=solana-fd-holder
+
+[Install]
+WantedBy=multi-user.target
