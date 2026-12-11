@@ -55,6 +55,11 @@ BOOT1=00000000-0000-4000-8000-000000000001   # this boot, and another one
 BOOT2=00000000-0000-4000-8000-000000000002
 
 # ── the world ─────────────────────────────────────────────────────────────────────────────────────────────────
+# A sleep in a stand-in can outlive its scenario: a daemon stopped or killed in its pause leaves the pause's child running (on a host
+# systemd ends it with the unit's cgroup), and so does a fetch that is still hanging when its scenario returns. Such a stand-in sleeps
+# with nap, which writes its pid down, and world ends it.
+nap() { sh -c 'echo $$ >> "$1"; exec sleep "$2"' nap "$FK/naps" "$1"; }   # to its caller a plain sleep: in the foreground a trap waits for its end
+end_naps() { local p; [[ -f "$FK/naps" ]] || return 0; while read -r p; do command kill "$p" 2>/dev/null; done < "$FK/naps"; }
 world() {   # world <daemon> <scenario> [args...] -> the scenario's verdict (its last output line: "pass: ..." or "FAIL: ...")
     local d="$1"; shift
     (
@@ -63,6 +68,7 @@ world() {   # world <daemon> <scenario> [args...] -> the scenario's verdict (its
         load_seam "$d" > /dev/null 2>&1 || { echo "FAIL: the daemon's functions did not load"; exit 0; }
         sim_setup
         "$@"
+        end_naps
     ) 2> "$WORK/world.err" < /dev/null | tail -1
 }
 check() {   # check <label> <daemon> <scenario> [args...]
@@ -114,7 +120,7 @@ sim_curl() {
     local u="" a st
     if [[ "$1" == -fsS ]]; then   # the dead-man's switch: its arguments and its config are kept; hb.rc fails it, hb.hang makes it hang
         printf '%s\n' "$*" >> "$FK/hb.argv"; cat >> "$FK/hb.stdin"
-        [[ -f "$FK/hb.hang" ]] && command sleep "$(cat "$FK/hb.hang")"
+        [[ -f "$FK/hb.hang" ]] && nap "$(cat "$FK/hb.hang")"
         [[ -f "$FK/hb.rc" ]] && return "$(cat "$FK/hb.rc")"
         return 0
     fi
@@ -543,7 +549,7 @@ s_first_instance() {
 }
 s_lock_dies_with_daemon() {   # the daemon killed during its pause: the pause's child must not keep the lock, or the restart exits 3 and is not retried
     ( trap - EXIT
-      sleep() { command sleep 2; }
+      sleep() { nap 2; }
       fdh_single_instance
       fdh_loop ) > /dev/null 2>&1 &
     local pid=$! i
@@ -581,7 +587,7 @@ s_parse() {
 # ── (15) SIGTERM ──────────────────────────────────────────────────────────────────────────────────────────────
 s_sigterm() {   # sent while the loop is in its pause: bash 5.2 can lose a TERM that arrives inside a $( ) (docs/SAFETY.md, Known bash behaviour)
     ( trap - EXIT
-      sleep() { command sleep 2; }
+      sleep() { nap 2; }
       fdh_install_traps
       fdh_loop ) > /dev/null 2>&1 &
     local pid=$! i rc
@@ -1279,9 +1285,10 @@ s_hb_silent() {   # a fetch that fails says nothing, and the URL is in no argume
 }
 s_hb_hang() {   # a service that does not answer: the cycle goes on at once
     HEARTBEAT_URL=$HB; echo 6 > "$FK/hb.hang"
-    local s=$SECONDS d
+    local s=$SECONDS d i
     fdh_cycle
     d=$(( SECONDS - s ))
+    for (( i = 0; i < 50; i++ )); do [[ -s "$FK/naps" ]] && break; command sleep 0.1; done   # the fetch is hanging by now: world can end it
     (( d < 4 )) && echo "pass: curl hangs 6 s: the cycle took $d s, the fetch runs beside it" || echo "FAIL: the cycle took $d s"
 }
 # ── (26) systemd never gives up on the fence, and a refusal at start waits before it exits ────────────────────
@@ -1300,7 +1307,7 @@ s_refuse_waits() {
 }
 s_refuse_sigterm() {   # SIGTERM in the wait ends it at once
     refuse_world
-    sleep() { : > "$FK/waiting"; command sleep 6; }
+    sleep() { : > "$FK/waiting"; nap 6; }
     ( FD_HOLDER_ENV="$FK/check.env"; fdh_loop() { exit 99; }; fdh_main ) > /dev/null 2>&1 &
     local pid=$! i s took rc
     for (( i = 0; i < 100; i++ )); do [[ -f "$FK/waiting" ]] && break; command sleep 0.1; done
