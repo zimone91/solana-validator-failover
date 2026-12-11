@@ -371,6 +371,7 @@ HEARTBEAT_PING_INTERVAL=""                # ping cadence (s); empty → defaults
 # the first cut pinned names no account on any cluster.)
 ALPENGLOW_FEATURE_ID="A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS"
 ALPENGLOW_GATE_CHECK_HOURS=6              # probe cadence (hours); 0 = off (drift-announced)
+RPC_WATCH_SECS=600                        # how often this spare checks that TIER2_RPC and TIER3_RPC still answer (s); 0 = off. Monitor only.
 # The lowest validator version the AG page calls ready (semantic version; getVersion solana-core on LOCAL_RPC; pre-release orders
 # before release). Default = the line this release is written and tested for; a lower value is drift-announced.
 MIN_VALIDATOR_VERSION="4.4.0"
@@ -751,6 +752,65 @@ heartbeat_ping() {
     [[ $(( now - _last_hb_ping )) -ge $HEARTBEAT_PING_INTERVAL ]] || return 0
     _last_hb_ping=$now
     curl -fsS -m 10 "$HEARTBEAT_URL" >/dev/null 2>&1 &
+    return 0
+}
+
+# ── RPC provider watch: the spare says when its providers stop answering ─────────────────────
+# The spare confirms a dead holder through TIER2_RPC, then TIER3_RPC; with both gone it cannot take the identity or page a takeover,
+# and in quiet times nothing said so (the start reads both, the Alpenglow tripwire every 6 hours asks TIER2 first: a dead TIER3 was
+# never noticed). So every RPC_WATCH_SECS, while this node is unstaked and no delinquency episode is open, each configured provider
+# gets one getSlot. Two runs in a row without an answer: down. One answer: up. It pages on a change only, and again every hour while
+# every provider is down. Monitor only: it decides nothing. No URL in any page or log line (a key is often part of it).
+_rpc_watch_at=""                          # mono second of the last run; "" = none yet: the first comes RPC_WATCH_SECS after the start
+_rpc_watch_miss=(); _rpc_watch_since=()   # per tier (2, 3): runs in a row without an answer, and the mono second of the first of them
+_rpc_watch_down=()                        # per tier: 1 = down
+_rpc_watch_all_paged=0                    # mono second of the last page that every provider is down; 0 = not all down
+_rpc_watch_answers() {   # <url>: one getSlot, at most 3 s; an answer is a whole number in .result
+    local out rc
+    out=$(curl -s -m 3 "$1" -X POST -H "Content-Type: application/json" -H "Cache-Control: no-cache" \
+        -d '{"jsonrpc":"2.0","id":1,"method":"getSlot"}' 2>/dev/null)
+    rc=$?
+    _watchdog_pet   # §5 per-op pet: a bounded op completed (curl -m 3)
+    [[ $rc -eq 0 && -n "$out" ]] || return 1
+    printf '%s' "$out" | jq -e '.result | type == "number" and . >= 0 and . == floor' >/dev/null 2>&1                  # [rpc watch: an answer]
+}
+_rpc_watch_check() {
+    [[ "${RPC_WATCH_SECS:-0}" =~ ^[0-9]+$ && $((10#$RPC_WATCH_SECS)) -gt 0 ]] || return 0                       # [rpc watch: off]
+    local now i url configured=0 down=0 newly=""
+    now=$(mono_now)
+    [[ -n "$_rpc_watch_at" ]] || { _rpc_watch_at=$now; return 0; }                                              # [rpc watch: the first run]
+    [[ $(( now - _rpc_watch_at )) -ge $((10#$RPC_WATCH_SECS)) ]] || return 0                                    # [rpc watch: cadence]
+    [[ -n "$UNSTAKED_PUBKEY" && "$_last_known_identity" == "$UNSTAKED_PUBKEY" ]] || return 0                    # [rpc watch: unstaked]
+    [[ ${FIRST_DELINQUENT_TIME:-0} -eq 0 ]] || return 0                                                         # [rpc watch: no episode]
+    _rpc_watch_at=$now
+    for i in 2 3; do
+        if [[ $i -eq 2 ]]; then url="$TIER2_RPC"; else url="$TIER3_RPC"; fi
+        [[ -n "$url" ]] || continue
+        configured=$(( configured + 1 ))
+        if _rpc_watch_answers "$url"; then
+            [[ -z "${_rpc_watch_down[i]:-}" ]] || alert_info "✅ RPC provider TIER${i} answers again"              # [rpc watch: up again]
+            _rpc_watch_miss[i]=0; _rpc_watch_down[i]=""
+            continue
+        fi
+        _rpc_watch_miss[i]=$(( ${_rpc_watch_miss[i]:-0} + 1 ))
+        [[ ${_rpc_watch_miss[i]} -eq 1 ]] && _rpc_watch_since[i]=$now
+        log_warn "[rpc-watch] TIER${i} did not answer getSlot (${_rpc_watch_miss[i]} run(s) in a row)"
+        if [[ ${_rpc_watch_miss[i]} -ge 2 && -z "${_rpc_watch_down[i]:-}" ]]; then                              # [rpc watch: down]
+            _rpc_watch_down[i]=1; newly="$newly $i"
+        fi
+        [[ -z "${_rpc_watch_down[i]:-}" ]] || down=$(( down + 1 ))
+    done
+    if [[ $configured -gt 0 && $down -eq $configured ]]; then                                                    # [rpc watch: all down]
+        if [[ $_rpc_watch_all_paged -eq 0 || $(( now - _rpc_watch_all_paged )) -ge 3600 ]]; then                 # [rpc watch: hourly]
+            _rpc_watch_all_paged=$now
+            alert "this spare cannot confirm a dead holder. It will not take the staked identity, and will not page a takeover, until one of them answers." "$_last_known_identity" "BOTH RPC PROVIDERS DOWN"
+        fi
+        return 0
+    fi
+    _rpc_watch_all_paged=0
+    for i in $newly; do
+        alert_warn "⚠️ RPC PROVIDER DOWN: TIER${i} has not answered for $(( (now - ${_rpc_watch_since[i]}) / 60 )) min. TIER$(( 5 - i )) still does; a takeover would be confirmed later than usual."
+    done
     return 0
 }
 
@@ -6948,6 +7008,7 @@ validate_numeric_config() {
     _validate_numeric FASTPATH_STAGGER_SECS 0              # v0.6.8 (Option A): per-node stagger floor
     _validate_numeric VOTE_LIVENESS_MIN_SPAN 0             # v0.7 (B3 s4, ratified): episodic observation-span floor behind a FROZEN take (0 = disabled, drift-announced)
     _validate_numeric ALPENGLOW_GATE_CHECK_HOURS 0         # v0.7 (pre-Block-4, №9): tripwire probe cadence in hours (0 = off, drift-announced)
+    _validate_numeric RPC_WATCH_SECS 0                     # v0.8: how often the RPC providers are checked, in seconds (0 = off; monitor only)
     _validate_semver MIN_VALIDATOR_VERSION                 # v0.7 (AG-1.5): the AG readiness minimum must be a semantic version
     _validate_numeric FENCE_ROT_CHECK_SECS 10                  # v0.7 (Block 5.4): armed fence-rot sweep cadence (floor 10; drift-announced)
     _validate_numeric FENCE_ROT_GRACE 0                         # v0.7 (Block 5.4): numeric shape first; the REAL floor is dynamic, just below
@@ -7656,6 +7717,7 @@ while $_running; do
     rotate_log
     heartbeat_ping   # v0.6.4: external watchdog ping — top of loop, before any `continue`
     _alpenglow_gate_check   # v0.7 (pre-Block-4, №9): read-only Alpenglow gate probe — self-gates on cadence; top of loop, NEVER inside a takeover/recovery/verdict path (act-then-alert untouched: this network read is nowhere near a mutation)
+    _rpc_watch_check   # v0.8: do TIER2 and TIER3 still answer? Every RPC_WATCH_SECS while unstaked with no episode open; it only pages; top of loop, NEVER inside a take path
     _version_startup_check   # v0.7 (AG-1.5): ONE startup page when the validator is below MIN_VALIDATOR_VERSION or its version stays unreadable; self-gates (60 s retries until decided); top of loop, NEVER inside a take path
     _vat_cycle   # v0.7 (AG-1.4): VAT admission of the vote account, read on its own schedule (epoch change / every 10 min while not admitted) - NOT every cycle; top of loop, NEVER inside a take path
     _fence_rot_check   # v0.7 (Block 5.4, §2.1-rev2.1 №2): armed holder-side fence re-verification — self-gates on _watchdog_active + cadence; bounded property reads + paging only, EXCEPT the grace-expiry graceful demote, which reuses the existing demote path (safety action first — act-then-alert holds inside it)

@@ -15,6 +15,8 @@ Release candidate: the node that holds the staked identity may now run full Fire
   (`SELF_FENCE_RETAKE_COOLDOWN`). The mark of that self-fence stayed in the state file for good, and every later reboot held the lockout in full again.
   Measured on the testnet pair: the spare took the identity 446 s after the holder died, instead of 70. The mark is now cleared when the lockout ends.
 - **An armed spare says that it is armed.** Its status line used to say that the node never takes the staked identity automatically.
+- **The spare pages when its RPC providers stop answering.** It confirms a dead holder through them, and with both gone it cannot take the identity or
+  page a takeover. New knob: `RPC_WATCH_SECS` (default 600, 0 = off).
 
 ## v0.7.0 — 2026-11-09
 

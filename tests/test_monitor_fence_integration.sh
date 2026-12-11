@@ -933,11 +933,14 @@ s_pets=$(grep -cE '^[[:space:]]*_watchdog_pet[[:space:]]+# §5 end-of-cycle pet'
 # for a unit under /etc/systemd/system) and took its post-op pet with it (-1 each); the PRIMARY's fast branch (state T / D) gained two bounded ops, each petted post-op - `systemctl stop --no-block`
 # (timeout -k 5 15) and the ActiveState read after it (timeout 5) - so the primary nets +1 and the standby -1. A3 re-derived: each new op is one bounded op + its pet (the request 20 s at its worst,
 # the read 5 s), inside the 22 s worst case; the kill that follows them is not an op that waits. Totals primary 51 -> 52, standby 56 -> 55.
+# +1 in the STANDBY at v0.8, the RPC provider watch (the pin MOVED, deliberately, in that diff; the primary is unchanged): _rpc_watch_answers' one getSlot (curl -m 3), petted post-op. It runs from the
+# top of the main loop every RPC_WATCH_SECS, only while unstaked with no episode open, never on a take path; two providers are two such ops, each petted. A3 re-derived: one bounded op + its pet
+# (3 + 7 = 10 s), inside the 22 s worst case. Totals standby 55 -> 56.
 p_total=$(grep -cE '^[[:space:]]*_watchdog_pet\b' "$PRIMARY")
 s_total=$(grep -cE '^[[:space:]]*_watchdog_pet\b' "$STANDBY")
-[[ "$p_total" == "52" && "$s_total" == "55" ]] \
-    && ok "(14b) total pet call-site pins: primary 51 calls (+def=52), standby 54 calls (+def=55) — deletion of any pet line trips this" \
-    || bad "(14b) total pet call-site count moved (primary=$p_total pinned 52, standby=$s_total pinned 55) — a pet line was added/deleted; re-derive the A3 arithmetic and move the pin in the same diff"
+[[ "$p_total" == "52" && "$s_total" == "56" ]] \
+    && ok "(14b) total pet call-site pins: primary 51 calls (+def=52), standby 55 calls (+def=56) — deletion of any pet line trips this" \
+    || bad "(14b) total pet call-site count moved (primary=$p_total pinned 52, standby=$s_total pinned 56) — a pet line was added/deleted; re-derive the A3 arithmetic and move the pin in the same diff"
 if ! grep -qE '^[[:space:]]*sleep "\$STARTUP_GRACE"' "$PRIMARY" && ! grep -qE '^[[:space:]]*sleep "\$STARTUP_GRACE"' "$STANDBY" && ! grep -qE '^[[:space:]]*sleep "\$RECOVERY_CHECK_INTERVAL"' "$PRIMARY"; then
     ok "(14c) the >=15s sleeps (STARTUP_GRACE x3, RECOVERY_CHECK_INTERVAL, hard-stop re-verify) go through _watchdog_sleep"
 else
