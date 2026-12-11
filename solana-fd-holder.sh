@@ -95,6 +95,7 @@ FDH_CGROUP_ROOT=/sys/fs/cgroup             # where the unit's cgroup lives (the 
 FDH_PROC_ROOT=/proc                          # where the processes are listed (the tests point it at a fake tree)
 FDH_FAIL_PAGE_SECS=60                        # a demote or a kill that keeps failing pages at most this often
 FDH_RESTORE_MAX_SECS=15                      # the oldest saved tenure a restarted fence takes up: RestartSec plus a slow stop
+FDH_REFUSE_WAIT_SECS=30                      # after the page of a refused start, before the exit
 FDH_PUBKEY_RE='^[1-9A-HJ-NP-Za-km-z]{32,44}$'
 
 # ========================= STATE =============================================
@@ -224,9 +225,13 @@ fdh_single_instance() {
     esac
 }
 
-fdh_refuse() {   # <why, naming the setting>: one ERROR line, one page, exit 1
+fdh_refuse() {   # <why, naming the setting>: one ERROR line, one page, a wait, exit 1
     log_error "REFUSED to start: $1"
     fdh_page_now "FD HOLDER REFUSED TO START" "$1"
+    # systemd starts the fence again, for ever (StartLimitIntervalSec=0 in its unit): the wait keeps a bad setting from paging
+    # every few seconds. In the background, so that a SIGTERM ends it at once.
+    sleep "$FDH_REFUSE_WAIT_SECS" 8>&- &                                            # [refuse: the wait]
+    wait $!
     exit 1
 }
 

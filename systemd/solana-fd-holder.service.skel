@@ -10,6 +10,8 @@
 Description=Solana failover: FD holder fence (switch a staked Firedancer to its unstaked identity when it stops voting)
 Documentation=https://github.com/zimone91/solana-validator-failover
 After=network.target
+# never give up: the default limit (5 starts in 10 s) would leave the fence dead
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

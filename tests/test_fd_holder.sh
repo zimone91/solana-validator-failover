@@ -31,6 +31,9 @@
 #        from another boot, about another process, cut or malformed -> a fresh tenure, and the log says why
 #   (22) --test-page: one page to Telegram; sent, refused, no network, not set; the token in no argument and no output
 #   (23) the version: --version, the start banner, and the facts job's version step, which holds the fence to the daemons'
+#   (24) could it demote: its files, and the running validator's binary and config; a page once a minute at most per throttle; --check
+#   (25) HEARTBEAT_URL: fetched once a minute, in the background, the URL on curl's stdin and nowhere else
+#   (26) the unit never gives up on the fence; a refusal at start waits 30 s, SIGTERM ends the wait
 #
 # harness: tests/lib/harness.sh - ok/bad + banners, paths, load_seam, mutate().
 set +e
@@ -1281,6 +1284,49 @@ s_hb_hang() {   # a service that does not answer: the cycle goes on at once
     d=$(( SECONDS - s ))
     (( d < 4 )) && echo "pass: curl hangs 6 s: the cycle took $d s, the fetch runs beside it" || echo "FAIL: the cycle took $d s"
 }
+# ── (26) systemd never gives up on the fence, and a refusal at start waits before it exits ────────────────────
+refuse_world() {   # a daemon that refuses to start (CHECK_INTERVAL=9); its page is an event too
+    start_world
+    printf 'LOG_FILE=%q\nSTATE_DIR=%q\nCHECK_INTERVAL=9\n' "$FK/check.log" "$FK/check.state" > "$FK/check.env"
+    fdh_send_telegram() { printf '%s\n' "$1" >> "$FK/pages"; echo page >> "$FK/events"; }
+}
+s_refuse_waits() {
+    refuse_world
+    sleep() { echo "sleep $*" >> "$FK/events"; }
+    ( FD_HOLDER_ENV="$FK/check.env"; fdh_loop() { exit 99; }; fdh_main ) > /dev/null 2>&1; local rc=$?
+    [[ $rc == 1 && "$(npage "FD HOLDER REFUSED TO START")" == 1 && "$(tr '\n' ' ' < "$FK/events")" == "page sleep 30 " ]] \
+        && echo "pass: a bad setting: one page, then 30 s, then exit 1" \
+        || echo "FAIL: rc $rc, pages $(npage "FD HOLDER REFUSED TO START"), events [$(tr '\n' ' ' < "$FK/events" | cut -c1-80)]"
+}
+s_refuse_sigterm() {   # SIGTERM in the wait ends it at once
+    refuse_world
+    sleep() { : > "$FK/waiting"; command sleep 6; }
+    ( FD_HOLDER_ENV="$FK/check.env"; fdh_loop() { exit 99; }; fdh_main ) > /dev/null 2>&1 &
+    local pid=$! i s took rc
+    for (( i = 0; i < 100; i++ )); do [[ -f "$FK/waiting" ]] && break; command sleep 0.1; done
+    s=$SECONDS
+    for (( i = 0; i < 3; i++ )); do kill -TERM "$pid" 2>/dev/null; command sleep 0.5; kill -0 "$pid" 2>/dev/null || break; done   # bash can lose a SIGTERM
+    wait "$pid"; rc=$?
+    took=$(( SECONDS - s ))
+    [[ -f "$FK/waiting" && $rc == 0 && $took -lt 4 ]] && grep -q 'SIGTERM: stopping' "$FK/check.log" \
+        && echo "pass: SIGTERM in the wait: it stops at once ($took s), exit 0" \
+        || echo "FAIL: in the wait $([[ -f "$FK/waiting" ]] && echo yes || echo no), exit $rc after $took s"
+}
+s_no_wait_elsewhere() {   # --check and --test-page answer at once
+    start_world
+    sleep() { echo "sleep $*" >> "$FK/events"; }
+    CK_ENV=CHECK_INTERVAL=9; run_check; local a=$CK_RC
+    CK_ENV=TELEGRAM_BOT_TOKEN=; run_check --test-page; local b=$CK_RC
+    [[ $a == 1 && $b == 1 && "$(grep -c '^sleep ' "$FK/events")" == 0 ]] \
+        && echo "pass: --check on a bad setting and --test-page without Telegram: exit 1 at once, no wait" \
+        || echo "FAIL: --check $a, --test-page $b, waits $(grep -c '^sleep ' "$FK/events")"
+}
+s_unit_never_gives_up() {   # s_unit_never_gives_up <unit file>
+    local u; u=$(awk '/^\[/ { s = ($0 == "[Unit]") } s' "$1")
+    [[ "$(printf '%s\n' "$u" | grep -c -x 'StartLimitIntervalSec=0')" == 1 && "$(grep -c -x 'Restart=always' "$1")" == 1 && "$(grep -c -x 'RestartPreventExitStatus=3' "$1")" == 1 ]] \
+        && echo "pass: the unit: StartLimitIntervalSec=0 in [Unit], Restart=always, exit 3 not restarted" \
+        || echo "FAIL: [Unit] is [$(printf '%s' "$u" | grep -v '^#' | tr '\n' ' ' | cut -c1-150)]"
+}
 s_hb_banner() {   # s_hb_banner <HEARTBEAT_URL> <what the banner says>
     HEARTBEAT_URL=$1
     fdh_banner
@@ -1590,6 +1636,11 @@ check "(25c) the URL is a secret" "$FDH" s_hb_silent
 check "(25d) curl hangs" "$FDH" s_hb_hang
 check "(25e) the banner: set" "$FDH" s_hb_banner "$HB" set
 check "(25e) the banner: not set" "$FDH" s_hb_banner "" "not set"
+echo ""; echo "─── (26) systemd never gives up; a refusal at start waits ───"
+check "(26a) a refusal" "$FDH" s_refuse_waits
+check "(26b) SIGTERM in the wait" "$FDH" s_refuse_sigterm
+check "(26c) --check, --test-page" "$FDH" s_no_wait_elsewhere
+check "(26d) the unit" "$FDH" s_unit_never_gives_up "$HARNESS_DIR/systemd/solana-fd-holder.service.skel"
 
 # ── (M) mutants: each rule broken on a copy of the daemon, and the scenario that holds it must turn red ───────
 # A mutant counts only when it parses and its scenario answers FAIL: (a mutant that merely crashes the world is "no verdict", a red).
@@ -1709,6 +1760,13 @@ mut "dead-man: the URL an argument"    '/# \[dead-man: the fetch\]$/ s/curl -fsS
 mut "dead-man: in the foreground"      '/# \[dead-man: the fetch\]$/ s| 2>&1 &| 2>\&1|'                            s_hb_hang
 mut "dead-man: not in DRY_RUN"         '/# \[dead-man: set\]$/ s/-n "$HEARTBEAT_URL"/-n "$HEARTBEAT_URL" \&\& "$DRY_RUN" != true/'   s_hb 'DRY_RUN=true' 3 "DRY_RUN"
 mut "dead-man: the URL in the banner"  's/dead-man'"'"'s switch: $dm/dead-man'"'"'s switch: $dm $HEARTBEAT_URL/'  s_hb_banner "$HB" set
+# a refusal at start
+mut "refuse: no wait"                  '/# \[refuse: the wait\]$/d'                                              s_refuse_waits
+mut "refuse: deaf in the wait"         '/# \[refuse: the wait\]$/ s/ 8>&- &/ 8>\&-/'                             s_refuse_sigterm
+if mutate "$HARNESS_DIR/systemd/solana-fd-holder.service.skel" '/^StartLimitIntervalSec=0$/d' "$WORK/unit.gives-up"; then
+    r=$(world "$FDH" s_unit_never_gives_up "$WORK/unit.gives-up")
+    case "$r" in FAIL:*) ok "(M) the unit gives up after five starts: killed" ;; *) bad "(M) the unit gives up after five starts: ${r:-no verdict}" ;; esac
+fi
 # the version
 mut "the banner says no version"             's/v${FO_VERSION} starting/starting/'                              s_banner_version
 if mutate "$FDH" '/^if \[\[ "\${BASH_SOURCE\[0\]}" == "\$0" && "\${1:-}" == "--version" \]\]; then$/,/^fi$/d' "$WORK/noversion.sh"; then
