@@ -33,9 +33,15 @@
 # dead validator run allocated, and every automatic restart then fails (ENOMEM) until it is closed. While staked, the fence
 # looks for one once a minute, with the heartbeat, and pages. It never signals it.
 #
+# Could it demote? With every Firedancer version in a folder of its own, FD_BIN and FD_CONFIG can still name the old one after an
+# upgrade, and Firedancer refuses a command from another build. Once a minute, whatever the identity, the fence looks: FD_BIN,
+# FD_CONFIG and the key file are there, and FD_UNIT's main process runs that binary with that config. If not, it pages; nothing
+# else changes, and a demote that is due is tried all the same.
+#
 # solana-fd-holder.sh --check: one read-only pass for the operator, before the unit is enabled and after any FD upgrade. The
-# start checks, then the identity, the four gauges, FD_UNIT's MainPID, the open viewers and the bound; the last line is
-# CHECK OK (exit 0) or CHECK NOT OK: <why> (exit 1). No page, no lock, nothing written to LOG_FILE or STATE_DIR, no demote.
+# start checks, then the identity, the four gauges, FD_UNIT's MainPID, the open viewers, whether FD_BIN and FD_CONFIG are the
+# running validator's, and the bound; the last line is CHECK OK (exit 0) or CHECK NOT OK: <why> (exit 1). No page, no lock,
+# nothing written to LOG_FILE or STATE_DIR, no demote.
 #
 # solana-fd-holder.sh --test-page: one page to Telegram, so the operator sees at the installation that pages arrive. It reads
 # the env file and nothing else; the last line is TEST PAGE SENT (exit 0) or TEST PAGE NOT SENT: <why> (exit 1).
@@ -98,6 +104,8 @@ FDH_RUNG_TEXT=""                             # why the current demote runs
 FDH_RB=unreadable                            # the last read-back after a demote
 FDH_MAIN_PID=""                              # the last reading of FD_UNIT's MainPID, "" = not read
 FDH_VIEWERS=""                               # the last look for viewers: "pid 12 (watch), pid 34 (monitor)", "" = none seen
+FDH_NOT_READY=""; FDH_RUNS=""                # could it demote: the reason it could not ("" = none seen); same = the validator's binary and config
+FDH_NR_REASON=""; FDH_NR_PAGED_AT=""         # that reason at the last look once a minute, and when it was last paged
 FDH_OTHER_PAGED_AT=""; FDH_FAIL_PAGED_AT=""; FDH_KILLFAIL_PAGED_AT=""; FDH_HB_AT=""
 
 fdh_reset_tenure() {   # everything that belongs to one staked tenure
@@ -658,6 +666,61 @@ fdh_viewer_watch() {   # <now>: while staked, once a minute - a page while a vie
     fdh_page "FD HOLDER: VIEWER OPEN" "$FDH_VIEWERS: the validator cannot restart after a crash until $until_closed"
 }
 
+# ========================= COULD IT DEMOTE? ==================================
+# <FD_BIN> <FD_CONFIG> <the validator's directory in /proc>: one line - "same" when it runs FD_BIN with FD_CONFIG, the reason when it
+# runs another binary or another config, nothing when that cannot be told. -ef compares files, not names: a link to FD_BIN is
+# FD_BIN; a copy of it, or a binary replaced or deleted since the validator started, is not.
+fdh_probe_running() {
+    local exe a cfg="" next="" at bin=""
+    if exe=$(readlink -- "$3/exe" 2>/dev/null); then
+        [[ "$3/exe" -ef "$1" ]] || { printf 'the validator runs %s, not FD_BIN %s\n' "$exe" "$1"; return 0; }   # [ready: the running binary]
+        bin=same
+    fi
+    while IFS= read -r -d '' a; do
+        if [[ -n "$next" ]]; then cfg=$a; break; fi
+        [[ "$a" == --config ]] && next=1
+        [[ "$a" == --config=* ]] && { cfg=${a#--config=}; break; }                      # [ready: --config=X]
+    done 2>/dev/null < "$3/cmdline"
+    [[ -n "$cfg" ]] || return 0
+    at=$cfg
+    [[ "$cfg" == /* ]] || at=$3/cwd/$cfg                                                # [ready: a relative path]
+    [[ "$at" -ef "$2" ]] || { printf 'the validator runs with %s, not FD_CONFIG %s\n' "$cfg" "$2"; return 0; }   # [ready: the running config]
+    [[ "$bin" == same ]] && echo same
+    return 0
+}
+
+fdh_readiness() {   # sets FDH_NOT_READY, the first reason a demote could fail ("" = none seen), and FDH_RUNS
+    local out
+    FDH_NOT_READY=""; FDH_RUNS=""
+    if [[ ! -f "$FD_BIN" || ! -x "$FD_BIN" ]]; then FDH_NOT_READY="FD_BIN $FD_BIN is not an executable file"          # [ready: FD_BIN]
+    elif [[ ! -f "$FD_CONFIG" || ! -r "$FD_CONFIG" ]]; then FDH_NOT_READY="FD_CONFIG $FD_CONFIG cannot be read"      # [ready: FD_CONFIG]
+    elif [[ ! -f "$UNSTAKED_KEYPAIR" || ! -r "$UNSTAKED_KEYPAIR" ]]; then FDH_NOT_READY="UNSTAKED_KEYPAIR cannot be read"   # [ready: the key file]
+    fi
+    [[ -z "$FDH_NOT_READY" ]] || return 0
+    fdh_read_main_pid
+    [[ -n "$FDH_MAIN_PID" && "$FDH_MAIN_PID" != 0 ]] || return 0                    # [ready: no main process]
+    # In a child under a time limit, like the look for viewers: reading a hung process's command line can block.
+    out=$(exec 8>&-; export -f fdh_probe_running; timeout -k 1 3 "$BASH" -c 'fdh_probe_running "$@"' _ "$FD_BIN" "$FD_CONFIG" "$FDH_PROC_ROOT/$FDH_MAIN_PID" 2>/dev/null) || return 0
+    case "$out" in
+        same) FDH_RUNS=same ;;
+        ?*) FDH_NOT_READY=$out ;;
+    esac
+}
+
+# Once a minute, with the heartbeat, whatever the identity: an upgrade happens on an unstaked node, and a page then is better than one
+# when the demote is due. It changes nothing else.
+fdh_readiness_watch() {   # <now>: a page while it could not demote, at most one per ALERT_THROTTLE; one line when that is over
+    local was=$FDH_NR_REASON
+    fdh_readiness
+    FDH_NR_REASON=$FDH_NOT_READY
+    if [[ -z "$FDH_NOT_READY" ]]; then
+        [[ -n "$was" ]] && log_info "CANNOT DEMOTE is over: no longer '$was'"       # [ready: over]
+        return 0
+    fi
+    fdh_due FDH_NR_PAGED_AT "$ALERT_THROTTLE" "$1" || return 0                      # [ready: throttle]
+    fdh_page "FD HOLDER: CANNOT DEMOTE" "$FDH_NOT_READY: a demote may fail. Correct fd-holder.env, then restart the fence"
+}
+
 # ========================= THE SAVED TENURE ==================================
 # A fence that dies in the middle of a tenure (a crash, a restart of its unit) must not restart the clocks. At the end of every
 # cycle of a node last seen staked (and around a demote command), the tenure goes to $STATE_DIR/tenure (on /run, so a reboot
@@ -740,10 +803,11 @@ fdh_restore_tenure() {
 }
 
 # ========================= ONE CYCLE =========================================
-fdh_heartbeat() {   # <now>: one line a minute; while staked, the look for viewers comes with it, after the rungs
+fdh_heartbeat() {   # <now>: one line a minute, after the rungs; with it, could it demote, and while staked, the look for viewers
     local tenure=- va=- fa=- holds=none
     fdh_due FDH_HB_AT 60 "$1" || return 0
     [[ "$FDH_LAST_KNOWN" == staked ]] && fdh_viewer_watch "$1"                      # [viewers: staked only]
+    fdh_readiness_watch "$1"                                                        # [ready: whatever the identity]
     if [[ "$FDH_LAST_KNOWN" == staked ]]; then
         tenure="$(( $1 - FDH_TENURE_START )) s"
         va="$(( $1 - FDH_V_RISE )) s ago"
@@ -782,7 +846,7 @@ fdh_cycle() {
 # One read-only pass, then exit: the daemon's env file and start checks, one read of the identity and of the metrics, MainPID,
 # the viewers and the bound. It never takes the lock, writes to LOG_FILE or STATE_DIR, pages or demotes, whatever DRY_RUN says.
 fdh_check() {
-    local looked=yes viewers wrong=""
+    local looked=yes viewers runs wrong=""
     log() { printf '%s: %s\n' "$1" "${*:2}" >&2; }                                   # [check: nothing into LOG_FILE]
     fdh_refuse() { printf 'NOT OK: %s\n' "$1"; exit 1; }                              # [check: no page]
     fdh_load_env
@@ -790,6 +854,7 @@ fdh_check() {
     fdh_read_identity
     fdh_read_metrics
     fdh_read_main_pid
+    fdh_readiness
     # Only root sees every process: as anyone else, "no viewer open" cannot be said.
     if [[ "$(id -u)" != 0 ]]; then looked=not-root                                    # [check: root]
     else fdh_find_viewers || looked=no
@@ -806,9 +871,13 @@ fdh_check() {
     printf 'votor_rank: %s\n' "${FDH_RANK:-unreadable}"
     printf 'MainPID of %s: %s\n' "$FD_UNIT" "${FDH_MAIN_PID:-unreadable}"
     printf 'viewers: %s\n' "$viewers"
+    if [[ "$FDH_RUNS" == same ]]; then runs="the running validator's"; else runs=unknown; fi   # [check: binary and config]
+    printf 'binary and config: %s\n' "$runs"
     fdh_bound
     printf 'B = %s s: the spare needs AG_TAKE_MARGIN_SLOTS >= %s\n' "$FDH_B" "$FDH_SLOTS"
-    if [[ "$FDH_ID" == unreadable ]]; then wrong="the identity cannot be read (getIdentity on $LOCAL_RPC)"   # [check: identity]
+    if [[ "$FDH_MAIN_PID" == 0 ]]; then wrong="FD_UNIT $FD_UNIT has no main process: is that the validator's unit, and is it running?"   # [check: no main process]
+    elif [[ -n "$FDH_NOT_READY" ]]; then wrong=$FDH_NOT_READY                                                  # [check: cannot demote]
+    elif [[ "$FDH_ID" == unreadable ]]; then wrong="the identity cannot be read (getIdentity on $LOCAL_RPC)"   # [check: identity]
     elif [[ "$FDH_ID" == other ]]; then wrong="the node runs ${FDH_ID_PUBKEY:0:4}…, neither STAKED_PUBKEY nor the unstaked key: the fence would not protect it"   # [check: other identity]
     elif [[ -z "$FDH_V" ]]; then wrong="the vote gauge replay_last_rewarded_vote_slot cannot be read ($METRICS_URL)"   # [check: vote gauge]
     elif [[ -z "$FDH_F" ]]; then wrong="the root gauge replay_root_slot cannot be read ($METRICS_URL)"        # [check: root gauge]

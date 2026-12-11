@@ -85,6 +85,7 @@ rc=0; [ -f "$d/fdbin.rc" ] && rc=$(cat "$d/fdbin.rc")
 exit "$rc"
 EOS
     chmod +x "$FK/fdbin"
+    : > "$FK/config.toml"; : > "$FK/unstaked.json"   # FD_CONFIG and UNSTAKED_KEYPAIR are there: the fence can demote (24)
     echo unstaked > "$FK/fdbin.effect"          # by default the demote works
     echo staked > "$FK/identity"
     echo 1000 > "$FK/mainpid"                   # what systemctl answers for MainPID
@@ -699,6 +700,7 @@ s_r_pending_gap() {   # s_r_pending_gap <MainPID after the freeze>: a demote fai
     fi
 }
 s_r_asks_when_blind() {
+    fdh_readiness_watch() { :; }   # it reads MainPID once a minute (24): off here, this is about rule R
     drive 300 h_rise
     local n; n=$(grep -c 'show -p MainPID' "$FK/systemctl.calls")
     [[ "$n" == 1 ]] && grep -q -x -F -e '-k 1 2 systemctl show -p MainPID --value firebam.service' "$FK/timeout.args" \
@@ -730,6 +732,7 @@ ck_why() {
 }
 s_check_ok() {
     start_world
+    mkproc 1000 "$FK/fdbin" firedancer run --config "$FK/config.toml"   # FD_UNIT's main process, on the fence's binary and config
     run_check
     local want='identity: staked
 replay_last_rewarded_vote_slot: 1000
@@ -738,10 +741,17 @@ replay_is_vote_account_inadmissible: 0
 votor_rank: 7
 MainPID of firebam.service: 1000
 viewers: none
+binary and config: the running validator'"'"'s
 B = 42 s: the spare needs AG_TAKE_MARGIN_SLOTS >= 218
 CHECK OK'
-    [[ $CK_RC == 0 && "$(cat "$FK/out")" == "$want" ]] && ck_untouched && echo "pass: all readable, no viewer: the nine lines, CHECK OK, exit 0; nothing run, written or paged" \
+    [[ $CK_RC == 0 && "$(cat "$FK/out")" == "$want" ]] && ck_untouched && echo "pass: all readable, no viewer, the validator's binary and config: the ten lines, CHECK OK, exit 0; nothing run, written or paged" \
         || echo "FAIL: $(ck_why): $(tr '\n' '|' < "$FK/out" | cut -c1-240)"
+}
+s_check_unknown() {   # nothing readable about the main process: no reason, and it says so
+    start_world
+    run_check
+    [[ $CK_RC == 0 && "$(grep -c -x -F -e 'binary and config: unknown' "$FK/out")" == 1 && "$(tail -1 "$FK/out")" == "CHECK OK" ]] && ck_untouched \
+        && echo "pass: the main process cannot be looked at: 'binary and config: unknown', CHECK OK" || echo "FAIL: $(ck_why): $(grep '^binary' "$FK/out" | cut -c1-80)"
 }
 s_check_not_ok() {   # s_check_not_ok <setup> <a line that must be there> <how the last line goes on after "CHECK NOT OK: ">
     start_world
@@ -1182,6 +1192,58 @@ s_version_step() {   # s_version_step [another version for the fence's copy]: th
             && echo "pass: CONTROL: only the fence says $1: the version step is red and names it" || echo "FAIL: rc $rc: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-180)"
     fi
 }
+# ── (24) can it demote? FD_BIN, FD_CONFIG and the key file are there, and the validator runs that binary and config ──
+NR="FD HOLDER: CANNOT DEMOTE"
+fdproc() { rm -rf "$FK/proc/7000"; mkproc 7000 "$1" firedancer "${@:2}"; echo 7000 > "$FK/mainpid"; }   # fdproc <exe> <argv...>: FD_UNIT's main process
+fdproc_ours() { fdproc "$FK/fdbin" run --config "$FK/config.toml"; }                                    # on the fence's own binary and config
+fdproc_copy() { cp "$FK/fdbin" "$FK/fdbin.copy"; fdproc "$FK/fdbin.copy" run --config "$FK/config.toml"; }   # on another build, as after an upgrade
+s_ready() {   # s_ready <setup> <the reason it gives, @ for the world's folder, "" = none> <what this shows>
+    fdproc_ours
+    eval "$1"
+    fdh_readiness
+    local want=${2//@/$FK}
+    [[ "$FDH_NOT_READY" == "$want" ]] && echo "pass: $3" || echo "FAIL: $3: [$FDH_NOT_READY], want [$want]"
+}
+nr_why() { printf 'CANNOT DEMOTE pages %s, FD_BIN calls %s, log [%s]' "$(npage "$NR")" "$(ncalls)" "$(grep -c 'CANNOT DEMOTE is over' "$FK/log")"; }
+s_nr_unstaked() {   # an upgrade happens on an unstaked node: the page comes then, not when a demote is due
+    echo unstaked > "$FK/identity"; fdproc_copy
+    drive 50 h_rise
+    local d="the validator runs $FK/fdbin.copy, not FD_BIN $FK/fdbin: a demote may fail. Correct fd-holder.env, then restart the fence"
+    [[ "$(npage "$NR")" == 1 && "$(grep -c -x -F -e "$d" "$FK/pages")" == 1 && "$(ncalls)" == 0 ]] \
+        && echo "pass: unstaked, the validator on another binary: one page at once, with the reason and what to do" || echo "FAIL: $(nr_why)"
+}
+s_nr_throttle() {
+    ALERT_THROTTLE=120; fdproc_copy
+    drive 290 h_rise
+    [[ "$(npage "$NR")" == 3 ]] && echo "pass: while it holds, one page per ALERT_THROTTLE: at +0, +120, +240" || echo "FAIL: $(nr_why) (want 3 pages)"
+}
+h_nr_fixed() { h_rise "$1"; (( $1 == 100 )) && fdproc_ours; }
+s_nr_over() {
+    echo unstaked > "$FK/identity"; fdproc_copy
+    drive 300 h_nr_fixed
+    [[ "$(npage "$NR")" == 1 && "$(grep -c '\[INFO\] CANNOT DEMOTE is over' "$FK/log")" == 1 ]] \
+        && echo "pass: corrected after 100 s: one INFO line says it is over, no more pages" || echo "FAIL: $(nr_why) (want 1 page, 1 line)"
+}
+s_nr_demotes_anyway() {
+    ROOT_STALL_SECS=10; fdproc_copy
+    drive 20 h_f_flat
+    [[ "$(npage "$NR")" == 1 && "$(ncalls)" == 1 ]] && echo "pass: a demote that is due is run all the same" || echo "FAIL: $(nr_why) (want 1 page, 1 call)"
+}
+s_nr_dry() {
+    DRY_RUN=true; echo unstaked > "$FK/identity"; fdproc_copy
+    drive 10 h_rise
+    [[ "$(npage "$NR")" == 1 ]] && echo "pass: DRY_RUN: the page all the same" || echo "FAIL: $(nr_why)"
+}
+s_nr_healthy() {   # control: the validator's own binary and config, staked, 200 s
+    fdproc_ours
+    drive 200 h_rise
+    [[ "$(grep -c . "$FK/pages")" == 0 && "$(grep -c 'CANNOT DEMOTE' "$FK/log")" == 0 ]] && echo "pass: the validator's own binary and config: no page, no line" || echo "FAIL: $(nr_why)"
+}
+s_nr_down() {   # a validator that is down is not a reason
+    echo unstaked > "$FK/identity"; echo 0 > "$FK/mainpid"
+    drive 130 h_rise
+    [[ "$(npage "$NR")" == 0 ]] && echo "pass: no main process (the validator is down or restarting): no page" || echo "FAIL: $(nr_why)"
+}
 
 # ── run ───────────────────────────────────────────────────────────────────────────────────────────────────────
 echo ""; echo "─── (1) V: our votes stop appearing in reward certificates ───"
@@ -1442,6 +1504,40 @@ check "(23a) --version" "$FDH" s_version "$FDH"
 check "(23b) the banner" "$FDH" s_banner_version
 check "(23c) the facts step" "$FDH" s_version_step
 check "(23c) control: another version" "$FDH" s_version_step 0.8.0-rc0
+echo ""; echo "─── (24) can it demote? ───"
+check "(24a) control: all in order" "$FDH" s_ready "" "" "the fence's binary and config, as the validator runs them: no reason"
+check "(24b) FD_BIN gone" "$FDH" s_ready 'rm -f "$FK/fdbin"' "FD_BIN @/fdbin is not an executable file" "gone"
+check "(24b) FD_BIN not executable" "$FDH" s_ready 'chmod -x "$FK/fdbin"' "FD_BIN @/fdbin is not an executable file" "no x bit"
+check "(24b) FD_BIN a folder" "$FDH" s_ready 'FD_BIN=$FK/state' "FD_BIN @/state is not an executable file" "not a file"
+check "(24c) FD_CONFIG gone" "$FDH" s_ready 'rm -f "$FK/config.toml"' "FD_CONFIG @/config.toml cannot be read" "gone"
+check "(24c) FD_CONFIG a folder" "$FDH" s_ready 'FD_CONFIG=$FK/state' "FD_CONFIG @/state cannot be read" "not a file"
+check "(24d) the key file gone" "$FDH" s_ready 'rm -f "$FK/unstaked.json"' "UNSTAKED_KEYPAIR cannot be read" "gone; its path is not named"
+check "(24d) the first reason" "$FDH" s_ready 'rm -f "$FK/fdbin" "$FK/config.toml"' "FD_BIN @/fdbin is not an executable file" "two gone: the first in the order"
+check "(24e) a copy of FD_BIN" "$FDH" s_ready 'fdproc_copy' "the validator runs @/fdbin.copy, not FD_BIN @/fdbin" "another file, whatever its bytes"
+check "(24e) a deleted binary" "$FDH" s_ready 'fdproc "$FK/fdbin (deleted)" run --config "$FK/config.toml"' "the validator runs @/fdbin (deleted), not FD_BIN @/fdbin" "the file the validator runs is gone"
+check "(24e) control: a link to FD_BIN" "$FDH" s_ready 'ln -s "$FK/fdbin" "$FK/fdbin.link"; fdproc "$FK/fdbin.link" run --config "$FK/config.toml"' "" "a link to FD_BIN is FD_BIN"
+check "(24e) control: FD_BIN a link" "$FDH" s_ready 'ln -s "$FK/fdbin" "$FK/fdbin.link"; FD_BIN=$FK/fdbin.link' "" "FD_BIN is a link to what runs"
+check "(24f) another config" "$FDH" s_ready ': > "$FK/other.toml"; fdproc "$FK/fdbin" run --config "$FK/other.toml"' "the validator runs with @/other.toml, not FD_CONFIG @/config.toml" "--config X"
+check "(24f) another config, =" "$FDH" s_ready ': > "$FK/other.toml"; fdproc "$FK/fdbin" run "--config=$FK/other.toml"' "the validator runs with @/other.toml, not FD_CONFIG @/config.toml" "--config=X"
+check "(24f) control: =, the same" "$FDH" s_ready 'fdproc "$FK/fdbin" run "--config=$FK/config.toml"' "" "--config=FD_CONFIG"
+check "(24f) control: a link" "$FDH" s_ready 'ln -s "$FK/config.toml" "$FK/link.toml"; fdproc "$FK/fdbin" run --config "$FK/link.toml"' "" "a link to FD_CONFIG is FD_CONFIG"
+check "(24f) control: a relative path" "$FDH" s_ready 'fdproc "$FK/fdbin" run --config config.toml; ln -s "$FK" "$FK/proc/7000/cwd"' "" "a relative --config is read from the validator's folder"
+check "(24f) a relative other" "$FDH" s_ready ': > "$FK/other.toml"; fdproc "$FK/fdbin" run --config other.toml; ln -s "$FK" "$FK/proc/7000/cwd"' "the validator runs with other.toml, not FD_CONFIG @/config.toml" "named as the validator has it"
+check "(24f) control: no --config" "$FDH" s_ready 'fdproc "$FK/fdbin" run' "" "no --config on its command line: nothing to compare"
+check "(24g) control: no main process" "$FDH" s_ready 'fdproc_copy; echo 0 > "$FK/mainpid"; mkdir -p "$FK/proc/0"; ln -s "$FK/fdbin.copy" "$FK/proc/0/exe"' "" "MainPID 0: no reason"
+check "(24g) control: the process gone" "$FDH" s_ready 'fdproc_copy; rm -rf "$FK/proc/7000"' "" "gone between the two reads: no reason"
+check "(24g) control: MainPID unread" "$FDH" s_ready 'fdproc_copy; : > "$FK/mainpid.fail"' "" "systemctl gives no answer: no reason"
+check "(24h) unstaked" "$FDH" s_nr_unstaked
+check "(24h) the throttle" "$FDH" s_nr_throttle
+check "(24h) over" "$FDH" s_nr_over
+check "(24h) the demote runs" "$FDH" s_nr_demotes_anyway
+check "(24h) DRY_RUN" "$FDH" s_nr_dry
+check "(24h) control: healthy" "$FDH" s_nr_healthy
+check "(24h) control: down" "$FDH" s_nr_down
+check "(24i) --check: unknown" "$FDH" s_check_unknown
+check "(24i) --check: no main process" "$FDH" s_check_not_ok 'echo 0 > "$FK/mainpid"' "binary and config: unknown" "FD_UNIT firebam.service has no main process: is that the validator's unit, and is it running?"
+check "(24i) --check: another binary" "$FDH" s_check_not_ok 'cp "$FK/fdbin" "$FK/fdbin.copy"; mkproc 1000 "$FK/fdbin.copy" firedancer run --config "$FK/config.toml"' "binary and config: unknown" "the validator runs "
+check "(24i) --check: another config" "$FDH" s_check_not_ok ': > "$FK/other.toml"; mkproc 1000 "$FK/fdbin" firedancer run --config "$FK/other.toml"' "binary and config: unknown" "the validator runs with "
 
 # ── (M) mutants: each rule broken on a copy of the daemon, and the scenario that holds it must turn red ───────
 # A mutant counts only when it parses and its scenario answers FAIL: (a mutant that merely crashes the world is "no verdict", a red).
@@ -1538,6 +1634,23 @@ mut "restart: saved without the demote"      '/# \[pending before the command\]$
 mut "test page: sent without Telegram set"   '/# \[test page: Telegram set\]$/ s/-z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID"/-n ""/'  s_tp_unset 'TELEGRAM_BOT_TOKEN=""'
 mut "test page: a refusal read as sent"      '/# \[test page: the answer\]$/ s/$rc -eq 0/0 -eq 0/'             s_tp_failed 'echo 7 > "$FK/tg.rc"' "no answer from api.telegram.org (curl exit 7)"
 mut "test page: writes into LOG_FILE"        '/# \[test page: nothing into LOG_FILE\]$/d'                      s_tp_sent
+# can it demote
+mut "ready: FD_BIN not looked at"      '/# \[ready: FD_BIN\]$/ s/! -f "$FD_BIN" || ! -x "$FD_BIN"/-n ""/'          s_ready 'rm -f "$FK/fdbin"' "FD_BIN @/fdbin is not an executable file" "gone"
+mut "ready: FD_BIN need not run"       '/# \[ready: FD_BIN\]$/ s/ || ! -x "$FD_BIN"//'                             s_ready 'chmod -x "$FK/fdbin"' "FD_BIN @/fdbin is not an executable file" "no x bit"
+mut "ready: FD_CONFIG not looked at"   '/# \[ready: FD_CONFIG\]$/ s/! -f "$FD_CONFIG" || ! -r "$FD_CONFIG"/-n ""/'  s_ready 'rm -f "$FK/config.toml"' "FD_CONFIG @/config.toml cannot be read" "gone"
+mut "ready: the key not looked at"     '/# \[ready: the key file\]$/ s/! -f "$UNSTAKED_KEYPAIR" || ! -r "$UNSTAKED_KEYPAIR"/-n ""/'   s_ready 'rm -f "$FK/unstaked.json"' "UNSTAKED_KEYPAIR cannot be read" "gone"
+mut "ready: the binary by name"        '/# \[ready: the running binary\]$/ s|"$3/exe" -ef "$1"|"$exe" == "$1"|'     s_ready 'ln -s "$FK/fdbin" "$FK/fdbin.link"; FD_BIN=$FK/fdbin.link' "" "a link"
+mut "ready: the binary not compared"   '/# \[ready: the running binary\]$/ s|"$3/exe" -ef "$1"|-n "$1"|'            s_ready 'fdproc_copy' "the validator runs @/fdbin.copy, not FD_BIN @/fdbin" "a copy"
+mut "ready: --config= unseen"          '/# \[ready: --config=X\]$/d'                                              s_ready ': > "$FK/other.toml"; fdproc "$FK/fdbin" run "--config=$FK/other.toml"' "the validator runs with @/other.toml, not FD_CONFIG @/config.toml" "--config=X"
+mut "ready: a relative config as is"   '/# \[ready: a relative path\]$/ s|at=$3/cwd/$cfg|at=$cfg|'                 s_ready 'fdproc "$FK/fdbin" run --config config.toml; ln -s "$FK" "$FK/proc/7000/cwd"' "" "relative"
+mut "ready: the config not compared"   '/# \[ready: the running config\]$/ s|"$at" -ef "$2"|-n "$2"|'                s_ready ': > "$FK/other.toml"; fdproc "$FK/fdbin" run --config "$FK/other.toml"' "the validator runs with @/other.toml, not FD_CONFIG @/config.toml" "another"
+mut "ready: MainPID 0 looked up"       '/# \[ready: no main process\]$/ s/ && "$FDH_MAIN_PID" != 0//'                s_ready 'fdproc_copy; echo 0 > "$FK/mainpid"; mkdir -p "$FK/proc/0"; ln -s "$FK/fdbin.copy" "$FK/proc/0/exe"' "" "MainPID 0"
+mut "ready: only while staked"         '/# \[ready: whatever the identity\]$/ s/fdh_readiness_watch/[[ "$FDH_LAST_KNOWN" == staked ]] \&\& fdh_readiness_watch/'   s_nr_unstaked
+mut "ready: no throttle"               '/# \[ready: throttle\]$/d'                                                 s_nr_throttle
+mut "ready: no word when it is over"   '/# \[ready: over\]$/d'                                                     s_nr_over
+mut "check: no main process is OK"     '/# \[check: no main process\]$/ s/"$FDH_MAIN_PID" == 0/-z x/'                s_check_not_ok 'echo 0 > "$FK/mainpid"' "binary and config: unknown" "FD_UNIT firebam.service has no main process"
+mut "check: cannot demote is OK"       '/# \[check: cannot demote\]$/ s/-n "$FDH_NOT_READY"/-n ""/'                  s_check_not_ok 'cp "$FK/fdbin" "$FK/fdbin.copy"; mkproc 1000 "$FK/fdbin.copy" firedancer run --config "$FK/config.toml"' "binary and config: unknown" "the validator runs "
+mut "check: always the validator's"    '/# \[check: binary and config\]$/ s/"$FDH_RUNS" == same/-n x/'                s_check_unknown
 # the version
 mut "the banner says no version"             's/v${FO_VERSION} starting/starting/'                              s_banner_version
 if mutate "$FDH" '/^if \[\[ "\${BASH_SOURCE\[0\]}" == "\$0" && "\${1:-}" == "--version" \]\]; then$/,/^fi$/d' "$WORK/noversion.sh"; then
