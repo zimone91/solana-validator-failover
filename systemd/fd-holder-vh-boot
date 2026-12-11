@@ -1,5 +1,5 @@
 #!/bin/bash
-# fd-vh-boot - optional helper: run by fd-vh-boot.service before every start of firebam.service, so that FireBAM (FD) comes up by itself
+# fd-holder-vh-boot - optional helper: run by fd-holder-vh-boot.service before every start of firebam.service, so that FireBAM (FD) comes up by itself
 # after a crash under a staked key. Nothing installs it. It is the only file of this repository that renames a vote-history file, and only
 # the unstaked boot identity's own, as below.
 # K = the identity FD boots with ([paths] identity_key of the --config of firebam.service): unstaked, it never votes. When the stake came to this box
@@ -20,7 +20,7 @@ export LC_ALL=C
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 say() {
-    echo "fd-vh-boot: $*"
+    echo "fd-holder-vh-boot: $*"
     exit 0
 }
 

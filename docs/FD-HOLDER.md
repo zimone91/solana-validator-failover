@@ -76,17 +76,17 @@ sudo systemctl restart solana-fd-holder
 Both run before every start of the validator's unit, which they expect to be called `firebam.service`, and keep its
 automatic restart working.
 
-- `fd-viewers-off` closes any `firedancer watch` still open from the previous run.
-- `fd-vh-boot` renames the boot identity's `vote_history-<key>.bin.bak` back to `.bin`; without it Firedancer does not
+- `fd-holder-viewers-off` closes any `firedancer watch` still open from the previous run.
+- `fd-holder-vh-boot` renames the boot identity's `vote_history-<key>.bin.bak` back to `.bin`; without it Firedancer does not
   start after a crash under the staked key. It acts only if the key file's name starts with `unstaked`. If the
   vote-history folder is on a filesystem mounted late at boot, name it in the unit's `RequiresMountsFor=` line.
 
 ```bash
-sudo install -m 755 systemd/fd-viewers-off systemd/fd-vh-boot /usr/local/sbin/
-sudo install -m 644 systemd/fd-viewers-off.service.skel /etc/systemd/system/fd-viewers-off.service
-sudo install -m 644 systemd/fd-vh-boot.service.skel /etc/systemd/system/fd-vh-boot.service
+sudo install -m 755 systemd/fd-holder-viewers-off systemd/fd-holder-vh-boot /usr/local/sbin/
+sudo install -m 644 systemd/fd-holder-viewers-off.service.skel /etc/systemd/system/fd-holder-viewers-off.service
+sudo install -m 644 systemd/fd-holder-vh-boot.service.skel /etc/systemd/system/fd-holder-vh-boot.service
 sudo systemctl daemon-reload
-sudo systemctl enable fd-viewers-off fd-vh-boot
+sudo systemctl enable fd-holder-viewers-off fd-holder-vh-boot
 ```
 
 ## Arming the spare
@@ -121,7 +121,7 @@ it. Arm one spare only.
 - While the node is staked, leave the boot identity's `vote_history-<key>.bin.bak` where Firedancer put it: the demote
   needs it.
 - The validator must be started as `firedancer run ...`: with an option before `run` the fence would report it as a viewer.
-- `fd-viewers-off` expects Firedancer's default memory mount, `/mnt/.fd`.
+- `fd-holder-viewers-off` expects Firedancer's default memory mount, `/mnt/.fd`.
 - After you change Firedancer's network provider (XDP or sockets), remove the old run's files from `/mnt/.fd/.huge` while Firedancer is stopped. They
   hold memory the new layout needs, and Firedancer then fails to start with ENOMEM.
 

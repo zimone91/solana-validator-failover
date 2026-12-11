@@ -25,7 +25,7 @@
 #   (17) rule R: a validator whose MainPID changed (0 included) restarted - no demote, no kill; the same or an unreadable one - the rungs act
 #   (18) --check: one read-only look - its lines, CHECK OK or CHECK NOT OK, the exit status; nothing run, written or paged
 #   (19) a viewer (another process of FD_BIN) on a staked node: a page per ALERT_THROTTLE, never a signal
-#   (20) the helpers: both parse; systemd/fd-viewers-off on a fake process list closes viewers only while no FD runs; systemd/fd-vh-boot
+#   (20) the helpers: both parse; systemd/fd-holder-viewers-off on a fake process list closes viewers only while no FD runs; systemd/fd-holder-vh-boot
 #        renames the boot identity's .bin.bak, or the .bin.swp of a switch cut short, to .bin, and nothing else
 #   (21) a restarted fence goes on with the tenure from $STATE_DIR/tenure: every timer, a pending demote, rule R; a file too old,
 #        from another boot, about another process, cut or malformed -> a fresh tenure, and the log says why
@@ -870,8 +870,8 @@ s_viewer_next_tenure() {
     [[ "$(nviewer)" == 2 ]] && echo "pass: unstaked at +30, staked again at +62: a second page at +120, ALERT_THROTTLE (600) starts over with the tenure" \
         || echo "FAIL: viewer pages $(nviewer) (want 2)"
 }
-# ── (20) systemd/fd-viewers-off: closes the viewers before FD starts ──────────────────────────────────────────
-VOFF="$HARNESS_DIR/systemd/fd-viewers-off"
+# ── (20) systemd/fd-holder-viewers-off: closes the viewers before FD starts ──────────────────────────────────────────
+VOFF="$HARNESS_DIR/systemd/fd-holder-viewers-off"
 voffproc() {   # voffproc <pid> <subcommand> [maps]: a firedancer process; "maps": it maps FD's memory under /mnt/.fd
     mkproc "$1" /opt/firebam/bin/firedancer /opt/firebam/bin/firedancer "$2" --config /x
     if [[ "${3:-}" == maps ]]; then printf '7f00-7f01 r--s 00000000 00:2a 11 /mnt/.fd/.gigantic/fd1_shmem\n' > "$FK/proc/$1/maps"
@@ -895,7 +895,7 @@ voff_why() { printf 'exit %s, signals [%s], said [%s]' "$VOFF_RC" "$(signals)" "
 s_voff_viewer() {
     voffproc 4200001 watch maps
     run_voff "$1"
-    [[ $VOFF_RC == 0 && "$(signals)" == "-INT 4200001 " ]] && grep -q 'closing 4200001 (watch)' "$FK/voff.out" && grep -q 'fd-viewers-off: closed' "$FK/voff.out" \
+    [[ $VOFF_RC == 0 && "$(signals)" == "-INT 4200001 " ]] && grep -q 'closing 4200001 (watch)' "$FK/voff.out" && grep -q 'fd-holder-viewers-off: closed' "$FK/voff.out" \
         && echo "pass: no FD runs, a viewer maps its memory: INT, closed, exit 0" || echo "FAIL: $(voff_why)"
 }
 s_voff_stubborn() {
@@ -924,10 +924,10 @@ s_voff_other_binary() {
     run_voff "$1"
     [[ $VOFF_RC == 0 && -z "$(signals)" ]] && echo "pass: another binary that maps the same files: not touched" || echo "FAIL: $(voff_why)"
 }
-# ── (20) systemd/fd-vh-boot: the boot identity gets its vote-history file back ────────────────────────────────
+# ── (20) systemd/fd-holder-vh-boot: the boot identity gets its vote-history file back ────────────────────────────────
 # The helper runs from a copy: a fake bin heads its PATH line (systemctl answers with firebam.service's ExecStart, python3 with the key file
 # and the vote-history folder) and its process list is $FK/proc. K, the boot identity, is UPK; a file of SPK stands for another identity's.
-VHB="$HARNESS_DIR/systemd/fd-vh-boot"
+VHB="$HARNESS_DIR/systemd/fd-holder-vh-boot"
 vhb_have() {   # vhb_have <words>: bin|bak|swp=<content|link|dangling|dir> is put there for K; fd=<run|run1>: FD runs; key=<name>: the key file's name; py=real: the real python3
     local w k v f
     for w in $1; do
@@ -1368,8 +1368,8 @@ check "(19g) FD_BIN a symlink" "$FDH" s_viewer_symlink
 check "(19h) two viewers" "$FDH" s_viewer_two
 check "(19i) unreadable entries" "$FDH" s_viewer_unreadable
 check "(19j) the next tenure" "$FDH" s_viewer_next_tenure
-echo ""; echo "─── (20) systemd/fd-viewers-off and fd-vh-boot ───"
-for h in fd-viewers-off fd-vh-boot; do
+echo ""; echo "─── (20) systemd/fd-holder-viewers-off and fd-holder-vh-boot ───"
+for h in fd-holder-viewers-off fd-holder-vh-boot; do
     if "${BASH:-bash}" -n "$HARNESS_DIR/systemd/$h" 2>/dev/null; then ok "(20) systemd/$h parses on this bash"; else bad "(20) systemd/$h does not parse on this bash"; fi
 done
 check "(20a) a viewer, no FD" "$FDH" s_voff_viewer "$VOFF"
@@ -1549,7 +1549,7 @@ if command -v flock > /dev/null 2>&1; then
 else
     echo "  ⏭ SKIP (M) the pause keeps the lock: no flock on this host"
 fi
-hmut() {   # hmut <label> <sed expression> <scenario> [args...]: a mutant of systemd/fd-viewers-off, the scenario run against it
+hmut() {   # hmut <label> <sed expression> <scenario> [args...]: a mutant of systemd/fd-holder-viewers-off, the scenario run against it
     local label="$1" expr="$2" s="$3" m r; shift 3
     m="$WORK/hmut-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
     mutate "$VOFF" "$expr" "$m" || return 1
@@ -1565,7 +1565,7 @@ hmut "helper: acts while FD runs"      '/FD runs (pid/d'                        
 hmut "helper: closes configure too"    '/" configure "/d'                                                                s_voff_configure
 hmut "helper: whatever it maps"        '/\/maps" 2> \/dev\/null/ s/grep -q .* && left+=/left+=/'                          s_voff_unmapped
 hmut "helper: any binary"              '/== \*\/firedancer \]\] || continue$/d'                                           s_voff_other_binary
-vmut() {   # vmut <label> <sed expression> <what is there> <the three files a sound helper leaves> <its line>: a mutant of systemd/fd-vh-boot fails there
+vmut() {   # vmut <label> <sed expression> <what is there> <the three files a sound helper leaves> <its line>: a mutant of systemd/fd-holder-vh-boot fails there
     local label="$1" expr="$2" m r
     m="$WORK/vmut-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
     mutate "$VHB" "$expr" "$m" || return 1
