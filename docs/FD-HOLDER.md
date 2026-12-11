@@ -81,9 +81,9 @@ automatic restart working.
 
 - `fd-holder-viewers-off` closes any `firedancer watch` still open from the previous run.
 - `fd-holder-vh-boot` gives the boot identity its vote-history file back: it renames `vote_history-<key>.bin.bak`, or
-  `.bin.swp` when Firedancer died in the middle of a switch, to `.bin`. It acts only if the key file's name starts with
-  `unstaked`. If the vote-history folder is on a filesystem mounted late at boot, name it in the unit's
-  `RequiresMountsFor=` line.
+  `.bin.swp` when Firedancer died in the middle of a switch, to `.bin`. Without it Firedancer does not start after a
+  crash under the staked key. It acts only if the key file's name starts with `unstaked`. If the vote-history folder is
+  on a filesystem mounted late at boot, name it in the unit's `RequiresMountsFor=` line.
 
 ```bash
 sudo install -m 755 systemd/fd-holder-viewers-off systemd/fd-holder-vh-boot /usr/local/sbin/
