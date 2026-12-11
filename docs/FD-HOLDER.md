@@ -134,4 +134,20 @@ it. Arm one spare only.
 
 ## Test results
 
-<!-- RESULTS -->
+One testnet pair, 10-11 December 2026, 100 runs. The holder ran FireBAM 26.11.3; the spare ran Jito-Solana 4.5.0-rc.1 with
+FO's standby, armed, `TAKEOVER_DELAY=60`. Times are seconds after the fault.
+
+| What failed | The Firedancer node | The spare took the key at |
+|---|---|---|
+| The validator was killed or stopped | came back on its unstaked key | 68-71 s |
+| Its network was cut for 32 s or longer | let go of the key at 31-34 s | 68-71 s |
+| It hung or froze | could not vote; came back on its unstaked key | 68-73 s |
+| Its host was rebooted | came back on its unstaked key | 70 s |
+| Its network was cut for up to 30 s, flapped, or lost 90 % of what it sent | kept the key | not at all |
+| All CPUs of its host were busy; its RPC was dead | kept the key | not at all |
+| The validator was killed while the spare's first RPC provider was down | | 101 s |
+
+A failover cost about 70 s of votes. With the fence on, no run had two working nodes on the staked key. With the fence off, a
+network cut did, for 81 s, until the network came back and Firedancer's own duplicate check stopped it.
+
+Not covered: mainnet, and a machine that freezes as a whole (only its processes were frozen).
