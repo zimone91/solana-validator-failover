@@ -765,10 +765,10 @@ _rpc_watch_at=""                          # mono second of the last run; "" = no
 _rpc_watch_miss=(); _rpc_watch_since=()   # per tier (2, 3): runs in a row without an answer, and the mono second of the first of them
 _rpc_watch_down=()                        # per tier: 1 = down
 _rpc_watch_all_paged=0                    # mono second of the last page that every provider is down; 0 = not all down
-_rpc_watch_answers() {   # <url>: one getSlot, at most 3 s; an answer is a whole number in .result
+_rpc_watch_answers() {   # <url>: one getSlot{finalized} (what the confirm reads ask for), at most 3 s; an answer is a whole number in .result
     local out rc
     out=$(curl -s -m 3 "$1" -X POST -H "Content-Type: application/json" -H "Cache-Control: no-cache" \
-        -d '{"jsonrpc":"2.0","id":1,"method":"getSlot"}' 2>/dev/null)
+        -d '{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"finalized"}]}' 2>/dev/null)
     rc=$?
     _watchdog_pet   # §5 per-op pet: a bounded op completed (curl -m 3)
     [[ $rc -eq 0 && -n "$out" ]] || return 1
@@ -7716,8 +7716,8 @@ while $_running; do
     STAT_CHECKS=$((STAT_CHECKS + 1))
     rotate_log
     heartbeat_ping   # v0.6.4: external watchdog ping — top of loop, before any `continue`
-    _alpenglow_gate_check   # v0.7 (pre-Block-4, №9): read-only Alpenglow gate probe — self-gates on cadence; top of loop, NEVER inside a takeover/recovery/verdict path (act-then-alert untouched: this network read is nowhere near a mutation)
     _rpc_watch_check   # v0.8: do TIER2 and TIER3 still answer? Every RPC_WATCH_SECS while unstaked with no episode open; it only pages; top of loop, NEVER inside a take path
+    _alpenglow_gate_check   # v0.7 (pre-Block-4, №9): read-only Alpenglow gate probe — self-gates on cadence; top of loop, NEVER inside a takeover/recovery/verdict path (act-then-alert untouched: this network read is nowhere near a mutation)
     _version_startup_check   # v0.7 (AG-1.5): ONE startup page when the validator is below MIN_VALIDATOR_VERSION or its version stays unreadable; self-gates (60 s retries until decided); top of loop, NEVER inside a take path
     _vat_cycle   # v0.7 (AG-1.4): VAT admission of the vote account, read on its own schedule (epoch change / every 10 min while not admitted) - NOT every cycle; top of loop, NEVER inside a take path
     _fence_rot_check   # v0.7 (Block 5.4, §2.1-rev2.1 №2): armed holder-side fence re-verification — self-gates on _watchdog_active + cadence; bounded property reads + paging only, EXCEPT the grace-expiry graceful demote, which reuses the existing demote path (safety action first — act-then-alert holds inside it)

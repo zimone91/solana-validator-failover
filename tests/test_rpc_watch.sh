@@ -10,7 +10,7 @@
 #   (2) what keeps it quiet: an open delinquency episode, an identity not read
 #   (3) the pages: one miss none, two one; the mirror; one per change; a flake none; the recovery
 #   (4) every provider down: one urgent page, again every hour; the only provider set; the same provider twice
-#   (5) the read: one getSlot, curl -m 3, Cache-Control: no-cache, a pet after it; what is not an answer; no URL in any line
+#   (5) the read: one getSlot{finalized}, curl -m 3, Cache-Control: no-cache, a pet after it; what is not an answer; no URL in any line
 #   (M) each rule broken on a copy of the daemon turns its scenario red
 #
 # harness: tests/lib/harness.sh - ok/bad + banners, paths, load_seam, extract_region, mutate().
@@ -23,7 +23,7 @@ U2=https://t2.example.invalid/v2/key-two-s3cret
 U3=https://t3.example.invalid/key-three-s3cret
 UPK=11111111111111111111111111111111
 SPK=11111111111111111111111111111112
-READ='{"jsonrpc":"2.0","id":1,"method":"getSlot"}'
+READ='{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"finalized"}]}'
 T0=1700000000
 
 # ── the world ─────────────────────────────────────────────────────────────────────────────────────────────────
