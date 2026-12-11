@@ -25,7 +25,8 @@
 #   (17) rule R: a validator whose MainPID changed (0 included) restarted - no demote, no kill; the same or an unreadable one - the rungs act
 #   (18) --check: one read-only look - its lines, CHECK OK or CHECK NOT OK, the exit status; nothing run, written or paged
 #   (19) a viewer (another process of FD_BIN) on a staked node: a page per ALERT_THROTTLE, never a signal
-#   (20) the helpers: systemd/fd-viewers-off on a fake process list closes viewers only while no FD runs; both parse
+#   (20) the helpers: both parse; systemd/fd-viewers-off on a fake process list closes viewers only while no FD runs; systemd/fd-vh-boot
+#        renames the boot identity's .bin.bak, or the .bin.swp of a switch cut short, to .bin, and nothing else
 #   (21) a restarted fence goes on with the tenure from $STATE_DIR/tenure: every timer, a pending demote, rule R; a file too old,
 #        from another boot, about another process, cut or malformed -> a fresh tenure, and the log says why
 #   (22) --test-page: one page to Telegram; sent, refused, no network, not set; the token in no argument and no output
@@ -923,6 +924,48 @@ s_voff_other_binary() {
     run_voff "$1"
     [[ $VOFF_RC == 0 && -z "$(signals)" ]] && echo "pass: another binary that maps the same files: not touched" || echo "FAIL: $(voff_why)"
 }
+# ── (20) systemd/fd-vh-boot: the boot identity gets its vote-history file back ────────────────────────────────
+# The helper runs from a copy: a fake bin heads its PATH line (systemctl answers with firebam.service's ExecStart, python3 with the key file
+# and the vote-history folder) and its process list is $FK/proc. K, the boot identity, is UPK; a file of SPK stands for another identity's.
+VHB="$HARNESS_DIR/systemd/fd-vh-boot"
+vhb_have() {   # vhb_have <words>: bin|bak|swp=<content|link|dangling|dir> is put there for K; fd=<run|run1>: FD runs; key=<name>: the key file's name; py=real: the real python3
+    local w k v f
+    for w in $1; do
+        k=${w%%=*}; v=${w#*=}
+        case "$k" in
+            fd) mkproc 4200001 /opt/firebam/bin/firedancer /opt/firebam/bin/firedancer "$v" --config /x; continue ;;
+            key) printf '#!/bin/sh\necho "%s %s %s"\n' "$UPK" "$FK/$v" "$FK/votor" > "$FK/bin/python3"; chmod +x "$FK/bin/python3"; continue ;;
+            py) rm -f "$FK/bin/python3"; mkkey "$FK/unstaked.json" 0
+                printf '[paths]\n  identity_key = "%s"\n  vote_history = "%s"\n' "$FK/unstaked.json" "$FK/votor" > "$FK/config.toml"; continue ;;
+        esac
+        f="$FK/votor/vote_history-$UPK.bin"; [[ $k == bin ]] || f="$f.$k"
+        case "$v" in
+            link) printf 'other\n' > "$FK/votor/vote_history-$SPK.bin.bak"; ln -s "$FK/votor/vote_history-$SPK.bin.bak" "$f" ;;
+            dangling) ln -s "$FK/votor/nothing" "$f" ;;
+            dir) mkdir "$f" ;;
+            *) printf '%s\n' "$v" > "$f" ;;
+        esac
+    done
+}
+vhb_state() {   # K's three files, "bin bak swp": a file's content, "link", "dir" or "-"
+    local s f out=""
+    for s in "" .bak .swp; do
+        f="$FK/votor/vote_history-$UPK.bin$s"
+        if [[ -L "$f" ]]; then out="$out link"; elif [[ -d "$f" ]]; then out="$out dir"; elif [[ -f "$f" ]]; then out="$out $(cat "$f")"; else out="$out -"; fi
+    done
+    printf '%s' "${out# }"
+}
+s_vhb() {   # s_vhb <helper> <what is there> <the three files after> <what its one line says> <what this shows>
+    local said rc
+    mkdir -p "$FK/bin" "$FK/votor"
+    sed -e "s|^PATH=|PATH=$FK/bin:|" -e "s|/proc/|$FK/proc/|g" "$1" > "$FK/vh-boot"
+    printf '#!/bin/sh\necho "{ path=/opt/firebam/bin/firedancer ; argv[]=/opt/firebam/bin/firedancer run --config %s ; ignore_errors=no }"\n' "$FK/config.toml" > "$FK/bin/systemctl"
+    chmod +x "$FK/bin/systemctl"
+    vhb_have "key=unstaked.json $2"
+    said=$("${BASH:-bash}" "$FK/vh-boot" 2>&1); rc=$?
+    [[ $rc == 0 && "$(vhb_state)" == "$3" && "$said" == *"$4"* && "$said" != *$'\n'* ]] && echo "pass: $5" \
+        || echo "FAIL: exit $rc, bin bak swp [$(vhb_state)], want [$3]; said [$(printf '%s' "$said" | tr '\n' ' ' | cut -c1-140)]"
+}
 # ── (21) a restarted fence goes on with the tenure ────────────────────────────────────────────────────────────
 # A fence is a process of its own: fdh_main (the lock, the start checks, the restore), then its cycles. Here it is a subshell, so what
 # it keeps in memory dies with it and only the files stay (the state directory, the log, the pages). These hooks give the gauges as a
@@ -1336,6 +1379,25 @@ check "(20c) control: a tile runs" "$FDH" s_voff_fd_runs "$VOFF" run1
 check "(20d) control: configure" "$FDH" s_voff_configure "$VOFF"
 check "(20e) control: maps nothing" "$FDH" s_voff_unmapped "$VOFF"
 check "(20f) control: another binary" "$FDH" s_voff_other_binary "$VOFF"
+VN=vote_history-1111.bin
+check "(20g) K's .bin is there" "$FDH" s_vhb "$VHB" "bin=B bak=K swp=S" "B K S" "$VN is there: nothing to do" "nothing, whatever lies beside it"
+check "(20h) a .bin.bak" "$FDH" s_vhb "$VHB" "bak=K" "K - -" "$VN.bak renamed back to $VN" "no .bin, a .bin.bak: it becomes the .bin"
+check "(20i) a switch cut short" "$FDH" s_vhb "$VHB" "swp=S" "S - -" "$VN.swp renamed back to $VN" "no .bin, no .bin.bak, a .bin.swp (FD died in a switch): it becomes the .bin"
+check "(20j) a .bin.bak and a .bin.swp" "$FDH" s_vhb "$VHB" "bak=K swp=S" "K - S" "$VN.bak renamed back to $VN" "the .bin.bak wins"
+check "(20k) none of them" "$FDH" s_vhb "$VHB" "" "- - -" "neither $VN nor its .bin.bak or .bin.swp is there" "nothing to do"
+check "(20l) control: a link at .bin.swp" "$FDH" s_vhb "$VHB" "swp=link" "- - link" "$VN.swp is not a plain file" "a link is never renamed"
+check "(20l) control: a folder at .bin.swp" "$FDH" s_vhb "$VHB" "swp=dir" "- - dir" "$VN.swp is not a plain file" "only a file is renamed"
+check "(20m) control: a link at .bin.bak" "$FDH" s_vhb "$VHB" "bak=dangling swp=S" "- link S" "$VN.bak is not a plain file" "something is at .bin.bak: the .bin.swp is left alone"
+check "(20m) control: a folder at .bin.bak" "$FDH" s_vhb "$VHB" "bak=dir swp=S" "- dir S" "$VN.bak is not a plain file" "something is at .bin.bak: the .bin.swp is left alone"
+check "(20n) control: a link at .bin" "$FDH" s_vhb "$VHB" "bin=dangling swp=S" "link - S" "$VN is there: nothing to do" "never over what is at .bin"
+check "(20o) control: FD runs" "$FDH" s_vhb "$VHB" "swp=S fd=run" "- - S" "FD runs (pid 4200001)" "nothing is renamed"
+check "(20o) control: a tile runs" "$FDH" s_vhb "$VHB" "swp=S fd=run1" "- - S" "FD runs (pid 4200001)" "nothing is renamed"
+check "(20p) control: another key file" "$FDH" s_vhb "$VHB" "swp=S key=identity.json" "- - S" "not an unstaked one" "a key file not named unstaked*: nothing"
+if command -v python3 > /dev/null 2>&1 && python3 -I -c 'import tomllib' > /dev/null 2>&1; then
+    check "(20q) the real key and config" "$FDH" s_vhb "$VHB" "swp=S py=real" "S - -" "$VN.swp renamed back to $VN" "the real python3 reads the key file and config.toml"
+else
+    echo "  ⏭ SKIP (20q): python3 with tomllib (3.11+) is not on this host - the helper's own python is not run here"
+fi
 echo ""; echo "─── (21) a restarted fence goes on with the tenure ───"
 check "(21a) a vote stall" "$FDH" s_rs_resumes h_vstop40 68 71 71 V "the fence dies 28 s into a vote stall, back 3 s later"
 check "(21a) back after 15 s" "$FDH" s_rs_resumes h_vstop40 68 83 83 V "back after 15 s, the most a restore allows"
@@ -1503,6 +1565,29 @@ hmut "helper: acts while FD runs"      '/FD runs (pid/d'                        
 hmut "helper: closes configure too"    '/" configure "/d'                                                                s_voff_configure
 hmut "helper: whatever it maps"        '/\/maps" 2> \/dev\/null/ s/grep -q .* && left+=/left+=/'                          s_voff_unmapped
 hmut "helper: any binary"              '/== \*\/firedancer \]\] || continue$/d'                                           s_voff_other_binary
+vmut() {   # vmut <label> <sed expression> <what is there> <the three files a sound helper leaves> <its line>: a mutant of systemd/fd-vh-boot fails there
+    local label="$1" expr="$2" m r
+    m="$WORK/vmut-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
+    mutate "$VHB" "$expr" "$m" || return 1
+    if ! "${BASH:-bash}" -n "$m" 2>/dev/null; then bad "(M) $label: the mutant does not parse"; return 1; fi
+    r=$(world "$FDH" s_vhb "$m" "$3" "$4" "$5" "$label")
+    case "$r" in
+        FAIL:*) ok "(M) $label: killed ($(printf '%s' "${r#FAIL: }" | cut -c1-90))" ;;
+        pass:*) bad "(M) $label: SURVIVED" ;;
+        *) bad "(M) $label: no verdict on the mutant $(head -2 "$WORK/world.err" 2>/dev/null | tr '\n' ' ' | cut -c1-150)" ;;
+    esac
+}
+# the third case: no .bin, nothing at .bin.bak, a plain file at .bin.swp
+vmut "boot helper: no third case"                '/then from=swp; fi$/d'                                     "swp=S" "S - -" "$VN.swp renamed back"
+vmut "boot helper: never mind the .bin"          '/say "\$name is there: nothing to do"; fi$/d'              "bin=B swp=S" "B - S" "$VN is there"
+vmut "boot helper: the .swp before the .bak"     's/\[ ! -e "\$bin.bak" \] && \[ ! -L "\$bin.bak" \]/[ -f "$bin.swp" ]/' "bak=K swp=S" "K - S" "$VN.bak renamed back"
+vmut "boot helper: a link at .bak is nothing"    's/ && \[ ! -L "\$bin.bak" \]//'                            "bak=dangling swp=S" "- link S" "$VN.bak is not a plain file"
+vmut "boot helper: a folder at .bak is nothing"  's/\[ ! -e "\$bin.bak" \] && //'                            "bak=dir swp=S" "- dir S" "$VN.bak is not a plain file"
+vmut "boot helper: renames a link"               's/\[ -L "\$src" \] || //'                                  "swp=link" "- - link" "$VN.swp is not a plain file"
+vmut "boot helper: renames what is not a file"   's/ || \[ ! -f "\$src" \]//'                                "swp=dir" "- - dir" "$VN.swp is not a plain file"
+# and what holds for every case
+vmut "boot helper: acts while FD runs"           '/say "FD runs (pid/d'                                      "swp=S fd=run" "- - S" "FD runs"
+vmut "boot helper: any key file"                 '/== unstaked\* \]\] || say/d'                              "swp=S key=identity.json" "- - S" "not an unstaked one"
 
 rm -rf "$WORK"
 results_banner

@@ -5,11 +5,16 @@
 # K = the identity FD boots with ([paths] identity_key of the --config of firebam.service): unstaked, it never votes. When the stake came to this box
 # (set-identity away from K), FD renamed vote_history-K.bin to vote_history-K.bin.bak. Without vote_history-K.bin, beside any other vote_history-*
 # file, FD refuses to start as K (fd_votor_tile.c:2905-2918 @6805ad35; three attempts, then firebam.service stays failed). FD's own guide
-# (book/guide/failover.md, "Restarts") gives the remedy: rename vote_history-<K>.bin.bak back to vote_history-<K>.bin. Exactly that is done here:
-#   vote_history-K.bin is there                        nothing
-#   it is missing and vote_history-K.bin.bak is there  mv -n .bin.bak -> .bin
-#   anything else                                      nothing
-# Never a file of another identity; never while FD runs; never when K's key file is not named "unstaked"; one line to the journal; always exit 0.
+# (book/guide/failover.md, "Restarts") gives the remedy: rename vote_history-<K>.bin.bak back to vote_history-<K>.bin. That is done here.
+# The third case below is a FD that died in the middle of a switch back to K. That switch first renames K's .bin.bak to .bin.swp, its staging
+# file (fd_votor_tile.c:2174), and names it .bin only at the end, after the last write (:1279-1284): a death in between leaves the .bin.swp
+# alone, and FD does not start then either (seen live: 54 restarts in 13 minutes).
+#   vote_history-K.bin is there                                          nothing
+#   it is missing and vote_history-K.bin.bak is there                    mv -n .bin.bak -> .bin
+#   it is missing, nothing is at .bin.bak and a file is at .bin.swp      mv -n .bin.swp -> .bin
+#   anything else                                                        nothing
+# Only a plain file is renamed, never a link, never over anything; never a file of another identity; never while FD runs; never when K's key
+# file is not named "unstaked"; one line to the journal; always exit 0.
 set -u
 export LC_ALL=C
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -57,7 +62,12 @@ done
 bin=$VH/vote_history-$K.bin
 name=vote_history-${K:0:4}.bin
 if [ -e "$bin" ] || [ -L "$bin" ]; then say "$name is there: nothing to do"; fi
-if [ -L "$bin.bak" ] || [ ! -f "$bin.bak" ]; then say "neither $name nor its .bin.bak is there: nothing to do"; fi
-mv -n -T -- "$bin.bak" "$bin" 2> /dev/null
-if [ -f "$bin" ] && [ ! -e "$bin.bak" ]; then say "$name.bak renamed back to $name"; fi
-say "$name.bak was NOT renamed to $name"
+from=bak
+# The .bin.swp only when nothing at all is at .bin.bak: then it is what a switch to K left when FD died in it (see the head of this file).
+if [ ! -e "$bin.bak" ] && [ ! -L "$bin.bak" ]; then from=swp; fi
+src=$bin.$from
+if [ ! -e "$src" ] && [ ! -L "$src" ]; then say "neither $name nor its .bin.bak or .bin.swp is there: nothing to do"; fi
+if [ -L "$src" ] || [ ! -f "$src" ]; then say "$name.$from is not a plain file: nothing done"; fi
+mv -n -T -- "$src" "$bin" 2> /dev/null
+if [ -f "$bin" ] && [ ! -e "$src" ]; then say "$name.$from renamed back to $name"; fi
+say "$name.$from was NOT renamed to $name"
