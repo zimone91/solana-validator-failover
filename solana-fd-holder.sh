@@ -38,6 +38,9 @@
 # FD_CONFIG and the key file are there, and FD_UNIT's main process runs that binary with that config. If not, it pages; nothing
 # else changes, and a demote that is due is tried all the same.
 #
+# A dead-man's switch: with HEARTBEAT_URL set, the fence fetches it once a minute, in DRY_RUN too, and the service behind it pages
+# when the fetches stop. Nothing else would see a fence that is stopped, failed or gone.
+#
 # solana-fd-holder.sh --check: one read-only pass for the operator, before the unit is enabled and after any FD upgrade. The
 # start checks, then the identity, the four gauges, FD_UNIT's MainPID, the open viewers, whether FD_BIN and FD_CONFIG are the
 # running validator's, and the bound; the last line is CHECK OK (exit 0) or CHECK NOT OK: <why> (exit 1). No page, no lock,
@@ -86,8 +89,9 @@ LOG_FILE=/var/log/solana-fd-holder.log
 STATE_DIR=/run/solana-fd-holder
 TELEGRAM_BOT_TOKEN=""
 TELEGRAM_CHAT_ID=""
+HEARTBEAT_URL=""                             # the dead-man's switch: fetched once a minute
 
-FDH_CGROUP_ROOT=/sys/fs/cgroup              # where the unit's cgroup lives (the tests point it at a fake tree)
+FDH_CGROUP_ROOT=/sys/fs/cgroup             # where the unit's cgroup lives (the tests point it at a fake tree)
 FDH_PROC_ROOT=/proc                          # where the processes are listed (the tests point it at a fake tree)
 FDH_FAIL_PAGE_SECS=60                        # a demote or a kill that keeps failing pages at most this often
 FDH_RESTORE_MAX_SECS=15                      # the oldest saved tenure a restarted fence takes up: RestartSec plus a slow stop
@@ -170,6 +174,17 @@ fdh_page() {   # <title> <detail>: into the log, then to Telegram in the backgro
 fdh_page_now() {   # the same in the foreground, for a copy that exits right after
     log_warn "PAGE: $1 - $2"
     fdh_send_telegram "$(fdh_page_text "$1" "$2")"
+}
+
+# The dead-man's switch: nothing on this host, and not the spare either, sees a fence that is stopped, failed or gone. Once a minute,
+# with the heartbeat line, the fence fetches HEARTBEAT_URL, and the service behind it pages when the fetches stop. In the background,
+# at most 10 s, so that it never delays a cycle. The URL is a secret: curl gets it in its config on stdin, never as an argument.
+# Nothing is kept, and a failure says nothing: the missing fetch is the signal.
+fdh_deadman() {
+    local u
+    [[ -n "$HEARTBEAT_URL" ]] || return 0                                           # [dead-man: set]
+    u=${HEARTBEAT_URL//\\/\\\\}; u=${u//\"/\\\"}                                    # a quoted value of curl's config
+    ( exec 8>&-; printf 'url = "%s"\n' "$u" | curl -fsS -m 10 --config - ) < /dev/null > /dev/null 2>&1 &   # [dead-man: the fetch]
 }
 
 fdh_due() {   # fdh_due <stamp variable> <interval> <now>: true, and stamps it, when the last one was <interval> or more ago
@@ -336,15 +351,17 @@ fdh_bound() {   # sets FDH_B, the bound in seconds, and FDH_SLOTS, the margin th
 }
 
 fdh_banner() {
-    local tg=empty kill_part=""
+    local tg=empty dm="not set" kill_part=""
     fdh_bound
     [[ "$ON_DEMOTE_FAIL" == kill ]] && kill_part=" + 2 (one read) + 2 (the kill)"
     [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] && tg="set"
+    [[ -n "$HEARTBEAT_URL" ]] && dm="set"
     log_info "=== FD holder fence (solana-fd-holder.sh) v${FO_VERSION} starting ==="
     log_info "FD_BIN=$FD_BIN FD_CONFIG=$FD_CONFIG FD_UNIT=$FD_UNIT UNSTAKED_KEYPAIR=$UNSTAKED_KEYPAIR"
     log_info "staked ${STAKED_PUBKEY:0:4}… unstaked ${FDH_UNSTAKED_PUBKEY:0:4}… VOTE_PUBKEY=$VOTE_PUBKEY LOCAL_RPC=$LOCAL_RPC METRICS_URL=$METRICS_URL"
     log_info "CHECK_INTERVAL=$CHECK_INTERVAL VOTE_STALL_SECS=$VOTE_STALL_SECS ROOT_STALL_SECS=$ROOT_STALL_SECS UNREADABLE_SECS=$UNREADABLE_SECS GAP_SECS=$GAP_SECS ARM_SECS=$ARM_SECS DEMOTE_TIMEOUT=$DEMOTE_TIMEOUT"
     log_info "DRY_RUN=$DRY_RUN ON_DEMOTE_FAIL=$ON_DEMOTE_FAIL ALERT_THROTTLE=$ALERT_THROTTLE LOG_FILE=$LOG_FILE STATE_DIR=$STATE_DIR Telegram=$tg"
+    log_info "dead-man's switch: $dm"
     log_info "bound B = max($VOTE_STALL_SECS, $ROOT_STALL_SECS, $UNREADABLE_SECS, $GAP_SECS, $ARM_SECS) + $CHECK_INTERVAL + $DEMOTE_TIMEOUT$kill_part = $FDH_B s: the spare needs AG_TAKE_MARGIN_SLOTS >= ceil(5 x B) + 8 = $FDH_SLOTS slots; a demote normally takes far less than DEMOTE_TIMEOUT ($DEMOTE_TIMEOUT s)"
     [[ "$ON_DEMOTE_FAIL" == page ]] && log_info "ON_DEMOTE_FAIL=page: B holds while set-identity answers within DEMOTE_TIMEOUT; a frozen validator cannot be demoted, but it cannot vote either, and the retried command works once it wakes"
     [[ "$DRY_RUN" == true ]] && log_warn "DRY_RUN=true: the fence only pages what it WOULD do; nothing is demoted"
@@ -816,6 +833,7 @@ fdh_heartbeat() {   # <now>: one line a minute, after the rungs; with it, could 
     [[ "$FDH_INADM" == 1 ]] && holds="vote account inadmissible"
     [[ "$FDH_RANK" == 18446744073709551615 ]] && holds="not in the stake set"
     log_info "heartbeat: identity $FDH_ID (last seen $FDH_LAST_KNOWN), tenure $tenure, vote slot ${FDH_V:-unreadable} (rose $va), root ${FDH_F:-unreadable} (rose $fa), holds $holds, DRY_RUN=$DRY_RUN"
+    fdh_deadman                                                                     # [dead-man: with the heartbeat]
 }
 
 fdh_cycle() {

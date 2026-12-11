@@ -109,6 +109,12 @@ EOS
 }
 sim_curl() {
     local u="" a st
+    if [[ "$1" == -fsS ]]; then   # the dead-man's switch: its arguments and its config are kept; hb.rc fails it, hb.hang makes it hang
+        printf '%s\n' "$*" >> "$FK/hb.argv"; cat >> "$FK/hb.stdin"
+        [[ -f "$FK/hb.hang" ]] && command sleep "$(cat "$FK/hb.hang")"
+        [[ -f "$FK/hb.rc" ]] && return "$(cat "$FK/hb.rc")"
+        return 0
+    fi
     for a in "$@"; do
         if [[ "$a" == --config ]]; then   # Telegram: accepted, unless tg.reply says otherwise or tg.rc makes curl fail
             printf '%s\n' "$*" >> "$FK/tg.argv"; cat >> "$FK/tg.stdin"
@@ -1244,6 +1250,43 @@ s_nr_down() {   # a validator that is down is not a reason
     drive 130 h_rise
     [[ "$(npage "$NR")" == 0 ]] && echo "pass: no main process (the validator is down or restarting): no page" || echo "FAIL: $(nr_why)"
 }
+# ── (25) the dead-man's switch: HEARTBEAT_URL fetched once a minute, the URL in no argument and no output ──────
+HB=https://hc.example.invalid/ping/s3cret-0000
+nhb() { local n; n=$(grep -c . "$FK/hb.argv" 2>/dev/null); printf '%s' "${n:-0}"; }
+s_hb() {   # s_hb <setup> <fetches in 150 s> <what this shows>
+    HEARTBEAT_URL=$HB
+    eval "$1"
+    drive 150 h_rise
+    local n; n=$(nhb)
+    if [[ "$2" == 0 ]]; then
+        [[ "$n" == 0 ]] && echo "pass: $3" || echo "FAIL: $3: $n fetches"
+        return
+    fi
+    [[ "$n" == "$2" && "$(grep -c -x -F -e '-fsS -m 10 --config -' "$FK/hb.argv")" == "$2" && "$(grep -c -x -F -e "url = \"$HB\"" "$FK/hb.stdin")" == "$2" ]] \
+        && echo "pass: $3" || echo "FAIL: $3: $n fetches (want $2), argv [$(head -1 "$FK/hb.argv" 2>/dev/null | cut -c1-60)]"
+}
+s_hb_silent() {   # a fetch that fails says nothing, and the URL is in no argument, no log line and no page
+    HEARTBEAT_URL=$HB; echo 22 > "$FK/hb.rc"
+    fdh_banner
+    drive 130 h_rise
+    local said; said=$(grep -c -F s3cret "$FK/log" "$FK/pages" "$FK/hb.argv" | grep -v ':0$' | tr '\n' ' ')
+    [[ -z "$said" && "$(nhb)" == 3 && "$(grep -c -e '\[WARN\]' -e '\[ERROR\]' "$FK/log")" == 0 && "$(grep -c . "$FK/pages")" == 0 ]] \
+        && echo "pass: curl fails: no line, no page; the URL in no argument, no log line, no page" \
+        || echo "FAIL: URL in [$said], fetches $(nhb), warnings $(grep -c -e '\[WARN\]' -e '\[ERROR\]' "$FK/log"), pages $(grep -c . "$FK/pages")"
+}
+s_hb_hang() {   # a service that does not answer: the cycle goes on at once
+    HEARTBEAT_URL=$HB; echo 6 > "$FK/hb.hang"
+    local s=$SECONDS d
+    fdh_cycle
+    d=$(( SECONDS - s ))
+    (( d < 4 )) && echo "pass: curl hangs 6 s: the cycle took $d s, the fetch runs beside it" || echo "FAIL: the cycle took $d s"
+}
+s_hb_banner() {   # s_hb_banner <HEARTBEAT_URL> <what the banner says>
+    HEARTBEAT_URL=$1
+    fdh_banner
+    [[ "$(grep -c -e "\[INFO\] dead-man's switch: $2\$" "$FK/log")" == 1 && "$(grep -c -F s3cret "$FK/log")" == 0 ]] \
+        && echo "pass: the banner says \"dead-man's switch: $2\" and not the URL" || echo "FAIL: [$(grep -F "dead-man" "$FK/log" | cut -c1-120)]"
+}
 
 # ── run ───────────────────────────────────────────────────────────────────────────────────────────────────────
 echo ""; echo "─── (1) V: our votes stop appearing in reward certificates ───"
@@ -1538,6 +1581,15 @@ check "(24i) --check: unknown" "$FDH" s_check_unknown
 check "(24i) --check: no main process" "$FDH" s_check_not_ok 'echo 0 > "$FK/mainpid"' "binary and config: unknown" "FD_UNIT firebam.service has no main process: is that the validator's unit, and is it running?"
 check "(24i) --check: another binary" "$FDH" s_check_not_ok 'cp "$FK/fdbin" "$FK/fdbin.copy"; mkproc 1000 "$FK/fdbin.copy" firedancer run --config "$FK/config.toml"' "binary and config: unknown" "the validator runs "
 check "(24i) --check: another config" "$FDH" s_check_not_ok ': > "$FK/other.toml"; mkproc 1000 "$FK/fdbin" firedancer run --config "$FK/other.toml"' "binary and config: unknown" "the validator runs with "
+echo ""; echo "─── (25) the dead-man's switch ───"
+check "(25a) set" "$FDH" s_hb "" 3 "fetched once a minute (3 times in 150 s): curl -fsS -m 10, the URL in curl's config on stdin"
+check "(25a) control: not set" "$FDH" s_hb 'HEARTBEAT_URL=""' 0 "HEARTBEAT_URL empty: nothing is fetched"
+check "(25b) DRY_RUN" "$FDH" s_hb 'DRY_RUN=true' 3 "DRY_RUN: fetched all the same"
+check "(25b) unstaked" "$FDH" s_hb 'echo unstaked > "$FK/identity"' 3 "an unstaked node: fetched all the same"
+check "(25c) the URL is a secret" "$FDH" s_hb_silent
+check "(25d) curl hangs" "$FDH" s_hb_hang
+check "(25e) the banner: set" "$FDH" s_hb_banner "$HB" set
+check "(25e) the banner: not set" "$FDH" s_hb_banner "" "not set"
 
 # ── (M) mutants: each rule broken on a copy of the daemon, and the scenario that holds it must turn red ───────
 # A mutant counts only when it parses and its scenario answers FAIL: (a mutant that merely crashes the world is "no verdict", a red).
@@ -1651,6 +1703,12 @@ mut "ready: no word when it is over"   '/# \[ready: over\]$/d'                  
 mut "check: no main process is OK"     '/# \[check: no main process\]$/ s/"$FDH_MAIN_PID" == 0/-z x/'                s_check_not_ok 'echo 0 > "$FK/mainpid"' "binary and config: unknown" "FD_UNIT firebam.service has no main process"
 mut "check: cannot demote is OK"       '/# \[check: cannot demote\]$/ s/-n "$FDH_NOT_READY"/-n ""/'                  s_check_not_ok 'cp "$FK/fdbin" "$FK/fdbin.copy"; mkproc 1000 "$FK/fdbin.copy" firedancer run --config "$FK/config.toml"' "binary and config: unknown" "the validator runs "
 mut "check: always the validator's"    '/# \[check: binary and config\]$/ s/"$FDH_RUNS" == same/-n x/'                s_check_unknown
+# the dead-man's switch
+mut "dead-man: never fetched"          '/# \[dead-man: with the heartbeat\]$/d'                                   s_hb "" 3 "fetched once a minute"
+mut "dead-man: the URL an argument"    '/# \[dead-man: the fetch\]$/ s/curl -fsS -m 10 --config -/curl -fsS -m 10 "$HEARTBEAT_URL"/'   s_hb_silent
+mut "dead-man: in the foreground"      '/# \[dead-man: the fetch\]$/ s| 2>&1 &| 2>\&1|'                            s_hb_hang
+mut "dead-man: not in DRY_RUN"         '/# \[dead-man: set\]$/ s/-n "$HEARTBEAT_URL"/-n "$HEARTBEAT_URL" \&\& "$DRY_RUN" != true/'   s_hb 'DRY_RUN=true' 3 "DRY_RUN"
+mut "dead-man: the URL in the banner"  's/dead-man'"'"'s switch: $dm/dead-man'"'"'s switch: $dm $HEARTBEAT_URL/'  s_hb_banner "$HB" set
 # the version
 mut "the banner says no version"             's/v${FO_VERSION} starting/starting/'                              s_banner_version
 if mutate "$FDH" '/^if \[\[ "\${BASH_SOURCE\[0\]}" == "\$0" && "\${1:-}" == "--version" \]\]; then$/,/^fi$/d' "$WORK/noversion.sh"; then

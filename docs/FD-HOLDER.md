@@ -55,6 +55,9 @@ sudo /opt/solana-failover/solana-fd-holder.sh --check
 
 With Telegram set, send one test page and see it on your phone: `sudo /opt/solana-failover/solana-fd-holder.sh --test-page`.
 
+A fence that has died sends nothing: set `HEARTBEAT_URL` to its own URL on an alert-on-absence service (healthchecks.io,
+Uptime Kuma), which pages when the fence stops fetching it.
+
 Start it. `DRY_RUN=true` is the default: it pages what it would do and does nothing.
 
 ```bash
