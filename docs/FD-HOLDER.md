@@ -77,9 +77,10 @@ Both run before every start of the validator's unit, which they expect to be cal
 automatic restart working.
 
 - `fd-holder-viewers-off` closes any `firedancer watch` still open from the previous run.
-- `fd-holder-vh-boot` renames the boot identity's `vote_history-<key>.bin.bak` back to `.bin`; without it Firedancer does not
-  start after a crash under the staked key. It acts only if the key file's name starts with `unstaked`. If the
-  vote-history folder is on a filesystem mounted late at boot, name it in the unit's `RequiresMountsFor=` line.
+- `fd-holder-vh-boot` gives the boot identity its vote-history file back: it renames `vote_history-<key>.bin.bak`, or
+  `.bin.swp` when Firedancer died in the middle of a switch, to `.bin`. It acts only if the key file's name starts with
+  `unstaked`. If the vote-history folder is on a filesystem mounted late at boot, name it in the unit's
+  `RequiresMountsFor=` line.
 
 ```bash
 sudo install -m 755 systemd/fd-holder-viewers-off systemd/fd-holder-vh-boot /usr/local/sbin/
@@ -124,6 +125,9 @@ it. Arm one spare only.
 - `fd-holder-viewers-off` expects Firedancer's default memory mount, `/mnt/.fd`.
 - After you change Firedancer's network provider (XDP or sockets), remove the old run's files from `/mnt/.fd/.huge` while Firedancer is stopped. They
   hold memory the new layout needs, and Firedancer then fails to start with ENOMEM.
+- When the whole cluster stops, the fence demotes too: from inside the node it looks the same as a cut.
+- If the disk with Firedancer's log and vote history hangs, the demote fails until the disk answers. Firedancer cannot
+  vote meanwhile: it writes its vote history before it sends a vote.
 
 ## Test results
 
