@@ -3,7 +3,7 @@
 All notable changes are documented here. Versions follow the project's internal `v0.6.x` line;
 `v0.6.9` is the first public release.
 
-## v0.8.0-rc1 — 2026-12-14
+## v0.8.0-rc1 — 2026-12-15
 
 Release candidate: the node that holds the staked identity may now run full Firedancer.
 
