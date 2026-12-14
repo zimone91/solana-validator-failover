@@ -44,7 +44,11 @@ title_banner "FD holder fence: the four rungs, the demote, kill, DRY_RUN, start 
 FDH="$HARNESS_DIR/solana-fd-holder.sh"
 if [[ ! -f "$FDH" ]]; then bad "(0) solana-fd-holder.sh is missing"; results_banner; fi
 if "${BASH:-bash}" -n "$FDH" 2>/dev/null; then ok "(0) solana-fd-holder.sh parses on this bash ($BASH_VERSION)"; else bad "(0) solana-fd-holder.sh does not parse on this bash"; fi
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/fdh.XXXXXX")
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/fdh.XXXXXX") && WORK=$(cd "$WORK" && pwd -P)   # canonical: macOS's TMPDIR ends in "/"
+# (20) puts the vote-history folder under WORK, and systemd/fd-holder-vh-boot takes only a plain absolute path for it. With another one it
+# refuses every scenario, and each of its mutants dies by that refusal, not by the rule it breaks.
+WORK_FORM='^(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$'
+[[ $WORK =~ $WORK_FORM ]] || { bad "(0) the work directory [$WORK] is not a path systemd/fd-holder-vh-boot takes - set TMPDIR to plain folder names (TMPDIR=${TMPDIR:-unset})"; rm -rf "$WORK"; results_banner; }
 
 # synthetic identities: 31 '1's and one digit (32 characters, not an address-length literal); UPK is the all-zero key
 UPK=11111111111111111111111111111111
