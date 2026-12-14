@@ -957,6 +957,11 @@ s_voff_other_binary() {
 # The helper runs from a copy: a fake bin heads its PATH line (systemctl answers with firebam.service's ExecStart, python3 with the key file
 # and the vote-history folder) and its process list is $FK/proc. K, the boot identity, is UPK; a file of SPK stands for another identity's.
 VHB="$HARNESS_DIR/systemd/fd-holder-vh-boot"
+VHB_PATH=$(sed -n 's/^PATH=//p' "$VHB")   # the helper sets its own PATH: what it would find there is asked there
+# The helper is a Linux program and renames with "mv -n -T". Where that mv has no -T (macOS), (20) gives it a stand-in that drops it: the
+# helper renames only onto a name nothing is at, where -T changes nothing. The stand-in refuses any other call.
+: > "$WORK/mv.a"
+if PATH=$VHB_PATH mv -n -T -- "$WORK/mv.a" "$WORK/mv.b" 2> /dev/null; then VHB_MV_T=1; else VHB_MV_T=0; fi
 vhb_have() {   # vhb_have <words>: bin|bak|swp=<content|link|dangling|dir> is put there for K; fd=<run|run1>: FD runs; key=<name>: the key file's name; py=real: the real python3
     local w k v f
     for w in $1; do
@@ -990,6 +995,7 @@ s_vhb() {   # s_vhb <helper> <what is there> <the three files after> <what its o
     sed -e "s|^PATH=|PATH=$FK/bin:|" -e "s|/proc/|$FK/proc/|g" "$1" > "$FK/vh-boot"
     printf '#!/bin/sh\necho "{ path=/opt/firebam/bin/firedancer ; argv[]=/opt/firebam/bin/firedancer run --config %s ; ignore_errors=no }"\n' "$FK/config.toml" > "$FK/bin/systemctl"
     chmod +x "$FK/bin/systemctl"
+    [[ $VHB_MV_T == 1 ]] || { printf '#!/bin/sh\n[ "$1 $2 $3 $#" = "-n -T -- 5" ] && exec /bin/mv -n -- "$4" "$5"\nexit 64\n' > "$FK/bin/mv"; chmod +x "$FK/bin/mv"; }
     vhb_have "key=unstaked.json $2"
     said=$("${BASH:-bash}" "$FK/vh-boot" 2>&1); rc=$?
     [[ $rc == 0 && "$(vhb_state)" == "$3" && "$said" == *"$4"* && "$said" != *$'\n'* ]] && echo "pass: $5" \
