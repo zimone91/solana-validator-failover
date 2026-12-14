@@ -1561,10 +1561,10 @@ check "(20n) control: a link at .bin" "$FDH" s_vhb "$VHB" "bin=dangling swp=S" "
 check "(20o) control: FD runs" "$FDH" s_vhb "$VHB" "swp=S fd=run" "- - S" "FD runs (pid 4200001)" "nothing is renamed"
 check "(20o) control: a tile runs" "$FDH" s_vhb "$VHB" "swp=S fd=run1" "- - S" "FD runs (pid 4200001)" "nothing is renamed"
 check "(20p) control: another key file" "$FDH" s_vhb "$VHB" "swp=S key=identity.json" "- - S" "not an unstaked one" "a key file not named unstaked*: nothing"
-if command -v python3 > /dev/null 2>&1 && python3 -I -c 'import tomllib' > /dev/null 2>&1; then
+if PATH=$VHB_PATH python3 -I -c 'import tomllib' > /dev/null 2>&1; then   # (20q) runs the python3 the helper finds: ask that one
     check "(20q) the real key and config" "$FDH" s_vhb "$VHB" "swp=S py=real" "S - -" "$VN.swp renamed back to $VN" "the real python3 reads the key file and config.toml"
 else
-    echo "  ⏭ SKIP (20q): python3 with tomllib (3.11+) is not on this host - the helper's own python is not run here"
+    echo "  ⏭ SKIP (20q): no python3 with tomllib (3.11+) on the helper's own PATH - its python is not run here"
 fi
 echo ""; echo "─── (21) a restarted fence goes on with the tenure ───"
 check "(21a) a vote stall" "$FDH" s_rs_resumes h_vstop40 68 71 71 V "the fence dies 28 s into a vote stall, back 3 s later"
