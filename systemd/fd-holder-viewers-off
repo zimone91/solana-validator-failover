@@ -1,0 +1,32 @@
+#!/bin/bash
+# fd-holder-viewers-off - optional helper: run by fd-holder-viewers-off.service before every start of firebam.service. Nothing installs it.
+# Firedancer's memory is files on hugetlbfs. A start unlinks the previous run's files and makes new ones, but the pages of an unlinked file come back
+# only when the last process that maps it is gone. An open `firedancer watch` (or another command of the same binary) maps them all: FD then cannot
+# start, "ENOMEM-Out of memory when trying to create workspace", at every automatic restart until that viewer is closed. Measured: 26 failed restarts
+# in 5 min, and the first one after the viewer was closed came up.
+# So, only while no FD runs: every process of the firedancer binary that still maps files under /mnt/.fd is told to quit (INT, then KILL after 3 s).
+# Nothing else is ever signalled; one line to the journal; always exit 0. FDH_PROC_ROOT is for the tests only.
+set -u
+export LC_ALL=C
+P=${FDH_PROC_ROOT:-/proc}
+left=()
+for p in "$P"/[0-9]*; do
+    x=$(readlink -- "$p/exe" 2> /dev/null) || continue
+    [[ ${x% (deleted)} == */firedancer ]] || continue
+    c=$(tr '\0' ' ' 2> /dev/null < "$p/cmdline")
+    if [[ $c == *" run "* || $c == *" run1 "* ]]; then echo "fd-holder-viewers-off: FD runs (pid ${p#"$P"/}): nothing done"; exit 0; fi
+    [[ $c == *" configure "* ]] && continue
+    grep -q ' /mnt/\.fd/' "$p/maps" 2> /dev/null && left+=("${p#"$P"/}")
+done
+[ ${#left[@]} -gt 0 ] || { echo "fd-holder-viewers-off: nothing maps the previous run's memory"; exit 0; }
+echo "fd-holder-viewers-off: closing $(for p in "${left[@]}"; do printf '%s (%s) ' "$p" "$(tr '\0' ' ' < "$P/$p/cmdline" 2> /dev/null | cut -d' ' -f2)"; done)"
+kill -INT "${left[@]}" 2> /dev/null
+for _ in 1 2 3 4 5 6; do
+    sleep 0.5; n=0
+    for p in "${left[@]}"; do [ -d "$P/$p" ] && n=$((n + 1)); done
+    [ $n -eq 0 ] && { echo "fd-holder-viewers-off: closed"; exit 0; }
+done
+kill -KILL "${left[@]}" 2> /dev/null
+sleep 0.5
+echo "fd-holder-viewers-off: killed"
+exit 0

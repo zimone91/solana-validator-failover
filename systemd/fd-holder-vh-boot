@@ -1,0 +1,73 @@
+#!/bin/bash
+# fd-holder-vh-boot - optional helper: run by fd-holder-vh-boot.service before every start of firebam.service, so that FireBAM (FD) comes up by itself
+# after a crash under a staked key. Nothing installs it. It is the only file of this repository that renames a vote-history file, and only
+# the unstaked boot identity's own, as below.
+# K = the identity FD boots with ([paths] identity_key of the --config of firebam.service): unstaked, it never votes. When the stake came to this box
+# (set-identity away from K), FD renamed vote_history-K.bin to vote_history-K.bin.bak. Without vote_history-K.bin, beside any other vote_history-*
+# file, FD refuses to start as K (fd_votor_tile.c:2905-2918 @6805ad35; three attempts, then firebam.service stays failed). FD's own guide
+# (book/guide/failover.md, "Restarts") gives the remedy: rename vote_history-<K>.bin.bak back to vote_history-<K>.bin. That is done here.
+# The third case below is a FD that died in the middle of a switch back to K. That switch first renames K's .bin.bak to .bin.swp, its staging
+# file (fd_votor_tile.c:2174), and names it .bin only at the end, after the last write (:1279-1284): a death in between leaves the .bin.swp
+# alone, and FD does not start then either (seen live: 54 restarts in 13 minutes).
+#   vote_history-K.bin is there                                          nothing
+#   it is missing and vote_history-K.bin.bak is there                    mv -n .bin.bak -> .bin
+#   it is missing, nothing is at .bin.bak and a file is at .bin.swp      mv -n .bin.swp -> .bin
+#   anything else                                                        nothing
+# Only a plain file is renamed, never a link, never over anything; never a file of another identity; never while FD runs; never when K's key
+# file is not named "unstaked"; one line to the journal; always exit 0.
+set -u
+export LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+say() {
+    echo "fd-holder-vh-boot: $*"
+    exit 0
+}
+
+# <config> -> "<public key of identity_key> <its path> <the vote-history folder>"
+PY=$(
+    cat << 'EOF'
+import json, sys, tomllib
+with open(sys.argv[1], 'rb') as f:
+    paths = tomllib.load(f)['paths']
+key, vh = paths['identity_key'], paths.get('vote_history') or paths['base']
+with open(key) as f:
+    k = json.load(f)
+if not (isinstance(k, list) and len(k) == 64 and all(isinstance(x, int) and 0 <= x <= 255 for x in k)):
+    sys.exit(1)
+b = bytes(k[32:])
+n, s = int.from_bytes(b, 'big'), ''
+while n:
+    n, r = divmod(n, 58)
+    s = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'[r] + s
+print('1' * (len(b) - len(b.lstrip(b'\0'))) + s, key, vh)
+EOF
+)
+re='^\{ path=[^ ;]+ ; argv\[\]=[^;{}]* --config ([^ ;{}]+) ; [^{}]*\}$'
+x=$(systemctl show -p ExecStart --value firebam.service 2> /dev/null)
+[[ $x =~ $re ]] || say "firebam.service has no single ExecStart with --config: nothing done"
+x=$(python3 -I -c "$PY" "${BASH_REMATCH[1]}" 2> /dev/null) || say "the config or its identity's key file could not be read: nothing done"
+re='^([1-9A-HJ-NP-Za-km-z]{32,44}) (/[A-Za-z0-9._/-]+) ((/[A-Za-z0-9_-][A-Za-z0-9._-]*)+)$'
+[[ $x =~ $re ]] || say "the identity or a path of the config is not of its form: nothing done"
+K=${BASH_REMATCH[1]} KEY=${BASH_REMATCH[2]} VH=${BASH_REMATCH[3]}
+[[ ${KEY##*/} == unstaked* ]] || say "the key file of ${K:0:4} is ${KEY##*/}, not an unstaked one: nothing done"
+[ -d "$VH" ] || say "there is no folder $VH: nothing done"
+for p in /proc/[0-9]*; do
+    x=$(readlink -- "$p/exe" 2> /dev/null) || continue
+    [[ ${x% (deleted)} == */firedancer ]] || continue
+    x=$(tr '\0' ' ' 2> /dev/null < "$p/cmdline")
+    # FD itself (run, its tiles run1), not a call of its command line (get-identity, ...)
+    if [[ $x == *" run "* ]] || [[ $x == *" run1 "* ]]; then say "FD runs (pid ${p#/proc/}): nothing done"; fi
+done
+bin=$VH/vote_history-$K.bin
+name=vote_history-${K:0:4}.bin
+if [ -e "$bin" ] || [ -L "$bin" ]; then say "$name is there: nothing to do"; fi
+from=bak
+# The .bin.swp only when nothing at all is at .bin.bak: then it is what a switch to K left when FD died in it (see the head of this file).
+if [ ! -e "$bin.bak" ] && [ ! -L "$bin.bak" ]; then from=swp; fi
+src=$bin.$from
+if [ ! -e "$src" ] && [ ! -L "$src" ]; then say "neither $name nor its .bin.bak or .bin.swp is there: nothing to do"; fi
+if [ -L "$src" ] || [ ! -f "$src" ]; then say "$name.$from is not a plain file: nothing done"; fi
+mv -n -T -- "$src" "$bin" 2> /dev/null
+if [ -f "$bin" ] && [ ! -e "$src" ]; then say "$name.$from renamed back to $name"; fi
+say "$name.$from was NOT renamed to $name"

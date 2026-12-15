@@ -1,7 +1,7 @@
 # Solana Validator Failover
 
 [![ci](https://github.com/zimone91/solana-validator-failover/actions/workflows/ci.yml/badge.svg)](https://github.com/zimone91/solana-validator-failover/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-65%20suites-brightgreen)](tests/run_all.sh)
+[![tests](https://img.shields.io/badge/tests-67%20suites-brightgreen)](tests/run_all.sh)
 [![bash](https://img.shields.io/badge/bash-3.2%20%C2%B7%205.2-brightgreen)](.github/workflows/ci.yml)
 [![shellcheck](https://img.shields.io/badge/shellcheck-clean-brightgreen)](.github/workflows/ci.yml)
 [![strace](https://img.shields.io/badge/strace-no%20network-brightgreen)](tests/strace-hermetic.sh)
@@ -98,7 +98,7 @@ Those runs, and the test pair's later move to `4.5.0-beta.0`, are listed in [doc
 
 - `agave-validator` (or Jito-Solana), `jq`, `curl`, `systemd`, run as root.
 - Two nodes sharing the same **staked** keypair, each with its own **unique unstaked** keypair. The staked keypair file has to be on the disk of **both** nodes, and that includes a spare that only pages: the installer stops without it, and each daemon reads the staked pubkey from that file when it starts and exits if it cannot.
-- The installer offers two validator types: `agave`, which covers Jito-Solana, and `frankendancer`, which it marks experimental. Firedancer is not offered.
+- The installer offers two validator types: `agave`, which covers Jito-Solana, and `frankendancer`, which it marks experimental. Full Firedancer is not offered: a holder that runs it is set up by hand, with its own fence ([docs/FD-HOLDER.md](docs/FD-HOLDER.md)).
 - The live drills ran on Ubuntu 22.04 and 24.04, on bare metal. CI runs the suites on bash 3.2 and 5.2.
 
 ## Install (one command)
@@ -284,7 +284,7 @@ Details and the residual-risk analysis: [docs/SAFETY.md](docs/SAFETY.md).
 ```bash
 cd tests && bash run_all.sh
 ```
-65 suites, parse-clean on bash 3.2+ (CI runs them on both bash 3.2 and 5.2). They drive the real self-fence / takeover / timing functions with
+67 suites, parse-clean on bash 3.2+ (CI runs them on both bash 3.2 and 5.2). They drive the real self-fence / takeover / timing functions with
 mocked I/O, and each safety fix ships with a control that fails when the fix is reverted. At the syscall level, `tests/strace-hermetic.sh`
 (CI's strace job, ubuntu-24.04) fails on any inet socket in the whole run. These are function-level tests — they do **not** prove cross-process
 ordering between two live systemd services; the live runs on the test pair are in [docs/FAILOVER-OVERVIEW.md](docs/FAILOVER-OVERVIEW.md#live-fault-tests),

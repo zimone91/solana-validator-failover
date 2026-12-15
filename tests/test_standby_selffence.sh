@@ -352,4 +352,77 @@ else
     echo "  ⏭ SKIP: (H1-g2) v0.6.8 baseline not present to compare"
 fi
 
+# ── (H1-i) the re-take lockout ends with its window ───────────────────────────────────────────
+# SELF_FENCE_DEMOTE_TIME is a mono stamp of one boot; load_state cannot tell how old a stamp of another boot is and re-holds
+# it in full. So the main loop clears it once the window has passed. Here the REAL main loop runs one cycle, with the REAL
+# save_state / load_state, <since> seconds after a self-fence; then the REAL attempt_takeover with every other gate green
+# is asked once; then the host reboots (another boot id, the mono clock starts again at 50).
+echo ""; echo "─── (H1-i) the lockout's mark is cleared once its window has passed: a reboot does not start it again ───"
+lk_run() {   # lk_run <script> <unstaked|behind|staked> <since> → mem=<mark>|file=<mark saved>|reboot=<mark after it>|lines=<log lines>|takes=<n>|role=<saved>
+    local script="$1" who="$2" since="$3" cut region d spk="$STAKED_PUBKEY" upk="$UNSTAKED_PUBKEY"
+    region=$(extract_region "$script" '^while \$_running; do' '^done$') || { echo "region=EMPTY"; return 0; }
+    cut=$(mktemp); sed -n '1,/MAIN LOOP/p' "$script" > "$cut"; d=$(mktemp -d)
+    (
+        set +e
+        # shellcheck disable=SC1090
+        source "$cut" > /dev/null 2>&1
+        eval "run_cycle() {
+$region
+}"
+        STAKED_PUBKEY="$spk"; UNSTAKED_PUBKEY="$upk"; VOTE_PUBKEY="VotePubkey1111111111111111111111111111111"
+        STATE_DIR="$d"; STATE_FILE="$d/state-standby"; SELF_FENCE_RETAKE_COOLDOWN=600; STANDBY_SELF_FENCE=true; GIVE_BACK_MODE=manual
+        CHECK_INTERVAL=1; _current_interval=1; _last_heartbeat=$(command date +%s); HEARTBEAT_INTERVAL=2000000000
+        T0=1700000000; _SIM_NOW=$T0; BOOT=boot-a
+        mono_now() { echo "$_SIM_NOW"; }; boot_id() { echo "$BOOT"; }
+        rotate_log() { :; }; heartbeat_ping() { :; }; _alpenglow_gate_check() { :; }; _version_startup_check() { :; }; _vat_cycle() { :; }; _fence_rot_check() { :; }
+        _g2_step() { :; }; _elapsed_step() { :; }; flush_pending_alerts() { :; }; display_status() { :; }; check_identity_collision() { return 0; }
+        _watchdog_pet() { :; }; _watchdog_sleep() { _running=false; }; sleep() { _running=false; }; curl() { return 7; }
+        LK=0; log_info() { case "$*" in *"Re-take lockout over"*) LK=$(( LK + 1 )) ;; esac; }; log_warn() { :; }; log_error() { :; }
+        alert() { return 0; }; alert_warn() { :; }; alert_info() { :; }; send_telegram() { return 0; }; send_webhook() { :; }
+        get_local_identity() { if [[ "$who" == staked ]]; then echo "$STAKED_PUBKEY"; else echo "$UNSTAKED_PUBKEY"; fi; }
+        tier1_check_local_health() { [[ "$who" != behind ]]; }   # behind: the cycle ends early, before its own save
+        local_check_delinquency() { return 1; }; check_self_fence_isolation() { return 1; }
+        CURRENT_IDENTITY="$UNSTAKED_PUBKEY"; SELF_FENCE_DEMOTE_TIME=$T0; save_state            # as the self-fence demote saves it
+        _SIM_NOW=$(( T0 + since ))
+        _running=true; run_cycle > /dev/null 2>&1
+        mem=$SELF_FENCE_DEMOTE_TIME
+        file=$(grep '^SELF_FENCE_DEMOTE_MONO=' "$STATE_FILE" | cut -d= -f2)
+        role=$(grep '^ROLE_AT_SAVE=' "$STATE_FILE" | cut -d= -f2)
+        _delinq_window="1111111111"; TAKEOVER_DELAY=60; TAKEOVER_COOLDOWN=0; LAST_TAKEOVER_TIME=0; EXTERNAL_CONFIRM_THROTTLE=0
+        _last_confirm_attempt=0; GOSSIP_VERIFY=false; VOTE_LIVENESS_VERIFY=true; _takeover_alert_sent=""; LAST_LIVENESS_ACTIVE_TIME=0
+        confirm_delinquency_external() { return 0; }; staked_is_actively_voting() { return 1; }
+        _liveness_first_vote=100; _liveness_first_tip=1; _liveness_first_ts=$(( _SIM_NOW - 200 )); _last_blind_end=0
+        FIRST_DELINQUENT_TIME=$(( _SIM_NOW - 100 )); takes=0; take_staked_identity() { takes=$(( takes + 1 )); return 0; }
+        attempt_takeover > /dev/null 2>&1
+        SELF_FENCE_DEMOTE_TIME=0; BOOT=boot-b; _SIM_NOW=50; load_state > /dev/null 2>&1          # the host rebooted
+        printf 'mem=%s|file=%s|reboot=%s|lines=%s|takes=%s|role=%s\n' "$mem" "$file" "$SELF_FENCE_DEMOTE_TIME" "$LK" "$takes" "$role"
+    )
+    rm -rf "$d" "$cut"
+}
+LK_OVER="mem=0|file=0|reboot=0|lines=1|takes=1|role=unstaked"                                  # cleared: no lockout after the reboot
+LK_HELD="mem=1700000000|file=1700000000|reboot=50|lines=0|takes=0|role=unstaked"             # kept: no take; the reboot re-holds it in full
+got=$(lk_run "$STANDBY" unstaked 600)
+[[ "$got" == "$LK_OVER" ]] && ok "(H1-i1) 600 s after the self-fence, a quiet cycle: the mark cleared in memory and in the file, one log line; a reboot starts no lockout" || bad "(H1-i1) $got"
+got=$(lk_run "$STANDBY" unstaked 599)
+[[ "$got" == "$LK_HELD" ]] && ok "(H1-i2) 599 s: the mark kept, the take refused; a reboot holds the lockout in full" || bad "(H1-i2) $got"
+got=$(lk_run "$STANDBY" unstaked 0)
+[[ "$got" == "$LK_HELD" ]] && ok "(H1-i3) right after the self-fence: no re-take (as before), the mark kept" || bad "(H1-i3) $got"
+got=$(lk_run "$STANDBY" behind 600)
+[[ "$got" == "$LK_OVER" ]] && ok "(H1-i4) the cycle that ends early (the node behind): the mark cleared and saved all the same" || bad "(H1-i4) $got"
+got=$(lk_run "$STANDBY" staked 600)
+[[ "$got" == "mem=0|file=0|reboot=0|lines=1|"*"|role=staked" ]] && ok "(H1-i5) a staked node: cleared too, saved with its role" || bad "(H1-i5) $got"
+got=$(lk_run "$STANDBY" staked 599)
+[[ "$got" == "mem=1700000000|file=1700000000|reboot=50|lines=0|"*"|role=staked" ]] && ok "(H1-i6) a staked node before the window ends: kept" || bad "(H1-i6) $got"
+lk_mutant() {   # lk_mutant <label> <sed expression> <who> <since> <what a correct daemon gives>: the mutant must give something else
+    local m; m=$(mktemp)
+    mutate "$STANDBY" "$2" "$m" || { rm -f "$m"; return 1; }
+    got=$(lk_run "$m" "$3" "$4")
+    if bash -n "$m" 2>/dev/null && [[ -n "$got" && "$got" != "$5" ]]; then ok "(H1-iM) $1: killed ($got)"; else bad "(H1-iM) $1: SURVIVED or broken ($got)"; fi
+    rm -f "$m"
+}
+lk_mutant "the main loop never clears it"    '/# \[lockout: every cycle\]$/d'                                      unstaked 600 "$LK_OVER"
+lk_mutant "cleared before its window ends"   '/# \[lockout: over\]$/ s/-ge ${SELF_FENCE_RETAKE_COOLDOWN:-600}/-ge 0/'  unstaked 599 "$LK_HELD"
+lk_mutant "cleared a second late"            '/# \[lockout: over\]$/ s/-ge ${SELF_FENCE_RETAKE_COOLDOWN:-600}/-gt ${SELF_FENCE_RETAKE_COOLDOWN:-600}/'  unstaked 600 "$LK_OVER"
+lk_mutant "cleared but not saved"            '/# \[lockout: saved\]$/d'                                           behind 600 "$LK_OVER"
+
 results_banner

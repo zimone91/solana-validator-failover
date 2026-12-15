@@ -44,6 +44,10 @@ acceptable is an operator decision; FO does not make it.
 **What FO does not do.** By default it does not take, re-take or pre-warm (armed, the standby takes - cold - and still never re-takes on the primary or pre-warms). It does not delete, move, copy, truncate or rewrite a vote-history file or a tower file — a census of
 the shipped scripts by bash's own parse (`tests/test_tower_handling.sh`) pins that — and it names agave's flag that switches the vote-history requirement off in exactly one shipped place, the standby's armed cold take, which CI pins.
 
+The daemons never touch a vote-history file. The one exception in this repository is the optional `systemd/fd-holder-vh-boot` helper for a
+Firedancer node ([FD-HOLDER.md](FD-HOLDER.md#two-optional-helpers)): no script installs it, and it renames only the unstaked key's own
+history file.
+
 **The retained take path, unreachable in v0.7.** The code that takes the staked identity the TowerBFT way (identity first, then the voter: the standby's `take_staked_identity`, the primary's `switch_to_staked`,
 `_prewarm_voter_add`) stays, behind the Alpenglow stop, as the base for a later release; only the tests reach it, by shadowing `_ag_mode` and the standby's `_ag_take_allowed`. What an armed standby runs is not that path but the cold take (voter first, the vote-history requirement switched off), below. The rest of this document —
 the cross-node invariant, the spare's own view, verified-demote, the timing tables — describes the gates that decide *when a page is sent* in v0.7, and the take that used to

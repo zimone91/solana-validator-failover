@@ -66,7 +66,7 @@ Also: `🛑` shutdown → Telegram only; `♥` heartbeat status → **log file o
 - The final re-check's `⚠️ Take ABORTED at the final re-check: …` pages *(the `RECOVERY_MODE=rpc` re-take — see "Both daemons" below)*
 
 ### ℹ️ Info (`alert_info` → Telegram only)
-- `🚀 PRIMARY v0.7.0 started [DRY_RUN]` / `🚀 PRIMARY v0.7.0 started [LIVE]` (the daemon's own version, `FO_VERSION`)
+- `🚀 PRIMARY v0.8.0-rc1 started [DRY_RUN]` / `🚀 PRIMARY v0.8.0-rc1 started [LIVE]` (the daemon's own version, `FO_VERSION`)
 - `🔍 3-tier: …` decision traces (switching / reset), `🔍 False positive …` and `🔍 Latency: LOCAL …`
 - `✅ PRIMARY back on STAKED (manual): …` / `ℹ️ Manual identity change detected: …`
 - `✅ PRIMARY internet recovered after N fail(s)`
@@ -100,6 +100,7 @@ Also: `🛑` shutdown → Telegram only; `♥` heartbeat status → **log file o
 | `ARMED SPARE NOT ATTESTED 🚨` | v0.7 (Block 6.1, §2.7): an **armed** spare at every daemon start (unthrottled) whose holder is not attested — no pairing token stored, a `fence=page-only` token, or an invalid one (the page names which). **This release has no relinquish-proof gate:** no provider's verdict conditions any take, armed or not; the spare takes on v0.6.x semantics, which the 6.3 re-check and the own-view veto can only hold. Fix: arm the holder first and pair this spare with the token it prints — from the release that wires the gate, an unpaired or invalidly paired spare's silence-based take is disabled, and an unpaired spare with no other provider configured (no `PRIMARY_UNSTAKED_PUBKEY`, or G2 disabled by `G2 VANTAGES NOT DISTINCT 🚨`) takes nothing at all. A `fence=page-only` token: the holder was armed with `DRY_RUN` not `false` — arm its REAL fence (`DRY_RUN=false` on the holder, then `failover arm` there) and pair with the new token. An INVALID pairing whose floor is shorter than `TAKEOVER_DELAY` (the delay raised after pairing): re-pairing is refused at intake (the arm's `P5-floor`) until the holder is re-armed with bounds whose floor covers `TAKEOVER_DELAY`, or the spare's `TAKEOVER_DELAY` is lowered into the range the arm prints |
 | `PROOF GATE BYPASS ARMED 🚨` | v0.7 (Block 6.1): an **armed** spare with `ALLOW_UNFENCED_TAKEOVER=true` — at every daemon start (unthrottled). The page says every take will bypass the relinquish-proof gate; in this release there is no gate to bypass, and the lever does what it did in v0.6.x: with `VOTE_LIVENESS_VERIFY=false` it lets the daemon start and the take run without the vote-liveness fence (with vote-liveness on, it changes no take). From the release that wires the gate, every take bypasses it |
 | `PROOF GATE BYPASSED 🚨` | the per-take half of the same lever, sent from `require_relinquish_proof` — which this release calls nowhere, so **it is not sent in this release**; listed for the release that wires the gate |
+| `BOTH RPC PROVIDERS DOWN` | v0.8: neither `TIER2_RPC` nor `TIER3_RPC` (or the only one set) has answered `getSlot` for two checks in a row (`RPC_WATCH_SECS`, while this node is unstaked and no delinquency episode is open): "this spare cannot confirm a dead holder. It will not take the staked identity, and will not page a takeover, until one of them answers." Repeats every hour while it lasts. Monitor only |
 
 The PRIMARY daemon carries the same proof-gate and G2 code (a byte-identical shared block) but never sends these
 pages: its role adapter is not a spare.
@@ -108,6 +109,7 @@ pages: its role adapter is not a spare.
 - `⚠️ STANDBY local validator unreachable! Cannot monitor — a failure of the holder will not be seen or paged.` *(throttled)*
 - `⚠️ STANDBY node too far behind or unhealthy! It is not ready to judge a holder failure (Tier-1 gate) — a failure would not be paged.` *(throttled)*
 - `⚠️ TIER2 (Alchemy) unreachable during takeover confirmation! Falling back to TIER3.` *(throttled)*
+- `⚠️ RPC PROVIDER DOWN: TIER… has not answered for … min. TIER… still does; a takeover would be confirmed later than usual.` *(v0.8: `TIER2` or `TIER3` missed two `getSlot` checks in a row (`RPC_WATCH_SECS`) while the other answers; once per outage. No URL in it)*
 - `⚠️ Delinquent but fence not clear: …. Waiting...` (the vote-liveness fence holding; the gossip check is advisory and never sets the reason). With both TIER2 and TIER3 unreachable the confirmation holds and logs `[CONFIRM] ⚠️ BOTH T2 and T3 unreachable — cannot confirm, holding` — a log line, not a page.
 - `⚠️ Take applied but the admin socket wedged (timeout rc 124/137) during set-identity — verify node health.` / `⚠️ authorized-voter add timed out after the take — voting may not start; run 'agave-validator --ledger … authorized-voter add <staked keypair>' manually.` *(v0.6.9 H4, after a wedged-but-applied take)*
 - `⚠️ Give-back applied but the admin socket wedged (…) — verify node health.` *(v0.6.9 H4)*
@@ -126,9 +128,10 @@ pages: its role adapter is not a spare.
   - `⚠️ G2 vantages A and B served BYTE-IDENTICAL getClusterNodes payloads — they are likely one provider/cache behind two names (no independent corroboration); verified-demote holds cannot-determine. Use two genuinely distinct providers.`
 
 ### ℹ️ Info (`alert_info` → Telegram only)
-- `🚀 STANDBY v0.7.0 started [DRY_RUN]` / `🚀 STANDBY v0.7.0 started [LIVE]` (the daemon's own version, `FO_VERSION`)
+- `🚀 STANDBY v0.8.0-rc1 started [DRY_RUN]` / `🚀 STANDBY v0.8.0-rc1 started [LIVE]` (the daemon's own version, `FO_VERSION`)
 - `✅ STANDBY delinquency cleared (window mostly clear)`
 - `✅ Takeover starvation over — episode closed (…)`
+- `✅ RPC provider TIER2 answers again` / `✅ RPC provider TIER3 answers again` *(v0.8: after an `RPC PROVIDER DOWN` or `BOTH RPC PROVIDERS DOWN`)*
 
 ### v0.6.8 fast-path (Option A) notes
 - `⚠️ Fast-path disabled: …. Set STANDBY_TAKEOVER_DELAY = the STANDBY's TAKEOVER_DELAY on every spare.` (`alert_warn` → Telegram + ntfy) — a required knob is missing;

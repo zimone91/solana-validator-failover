@@ -85,8 +85,8 @@ nt=$(scan_files "$HARNESS_DIR" | grep -c '/tests/'); nd=$(scan_files "$HARNESS_D
 nsh=$(scan_files "$HARNESS_DIR" | grep -c -E '/(deploy-failover|deploy-failover-standby|solana-primary-failover|solana-standby-failover|install|failover-arm)\.sh$'); nsd=$(scan_files "$HARNESS_DIR" | grep -c '/systemd/')
 nlit=$(scan_files "$HARNESS_DIR" | while IFS= read -r f; do literals "$f"; done | cut -d: -f3 | LC_ALL=C sort -u | wc -l | tr -d ' ')
 if [[ "$nt" -ge 40 && "$nd" -ge 5 && "$nsh" == 6 && "$nsd" -ge 5 ]] && scan_files "$HARNESS_DIR" | grep -q '/README.md$' && scan_files "$HARNESS_DIR" | grep -q '/SECURITY.md$' \
-   && scan_files "$HARNESS_DIR" | grep -q '/CHANGELOG.md$' && [[ "$(scan_files "$HARNESS_DIR" | grep -c '\.example$')" == "2" ]]; then
-    ok "(1a) the scan is not vacuous: $nfiles files ($nt under tests/, $nd under docs/, $nsh shipped scripts, $nsd under systemd/, README.md, SECURITY.md, CHANGELOG.md, 2 templates), $nlit distinct 43/44-character literals"
+   && scan_files "$HARNESS_DIR" | grep -q '/CHANGELOG.md$' && [[ "$(scan_files "$HARNESS_DIR" | grep -c '\.example$')" == "3" ]]; then
+    ok "(1a) the scan is not vacuous: $nfiles files ($nt under tests/, $nd under docs/, $nsh shipped scripts, $nsd under systemd/, README.md, SECURITY.md, CHANGELOG.md, 3 templates), $nlit distinct 43/44-character literals"
 else
     bad "(1a) the scan reads too little: $nfiles files ($nt under tests/, $nd under docs/, $nsh of 6 shipped scripts, $nsd under systemd/)"
 fi

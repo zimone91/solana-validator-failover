@@ -11,7 +11,7 @@ shopt -u patsub_replacement 2>/dev/null || true
 # daemon). The facts job pins it equal in both daemons and both deploy scripts, equal to the version of the CHANGELOG's first release heading, and carried by the env templates' line 2, the
 # manual's title and the notification entries. `--version` answers only when this file is EXECUTED (a sourced copy - the test seam, an operator's `source` - never exits here), before anything else
 # runs: no environment, no file, no network.
-FO_VERSION="0.7.0"
+FO_VERSION="0.8.0-rc1"
 if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == "--version" ]]; then
     _fo_name=${0##*/}; _fo_name=${_fo_name%.sh}
     printf '%s %s\n' "$_fo_name" "$FO_VERSION"; exit 0
@@ -2199,9 +2199,14 @@ _alpenglow_gate_check() {
 }
 # _alpenglow_status_line — the standing status line, on the ♥ Heartbeat cadence (the _proof_status_line surface)
 _alpenglow_status_line() {
-    local _asl_s="${_alpenglow_gate_state:-undetermined}"
+    local _asl_s="${_alpenglow_gate_state:-undetermined}" _asl_do="this node never takes the staked identity automatically"
     [[ "$_asl_s" == "active" && -n "${_alpenglow_gate_slot:-}" ]] && _asl_s="active since slot ${_alpenglow_gate_slot}"
-    log_info "[alpenglow] tripwire: ${_asl_s}${_alpenglow_gate_tier:+ via ${_alpenglow_gate_tier}} | AG mode ON — this node never takes the staked identity automatically"
+    # Only the spare has an armed take: on an armed one the line says what the node does.
+    if _proof_role_is_spare && [[ "${AG_ARMED_TAKE:-}" == "true" ]]; then   # [status line: armed]
+        _asl_do="this node is ARMED: it takes the staked identity by itself when every gate and the readiness margin allow it"
+        [[ "${DRY_RUN:-}" == "true" ]] && _asl_do="this node is ARMED but DRY_RUN=true: it takes nothing, it only reports when it would"
+    fi
+    log_info "[alpenglow] tripwire: ${_asl_s}${_alpenglow_gate_tier:+ via ${_alpenglow_gate_tier}} | AG mode ON — ${_asl_do}"
 }
 
 # ── [ag] shared block — BYTE-IDENTICAL in both daemons (AG-1; pinned by tests/test_alpenglow_tripwire.sh) ──
